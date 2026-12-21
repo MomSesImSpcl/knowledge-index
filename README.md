@@ -79,6 +79,10 @@ node src/main.js search "false sharing between threads" --max-tokens 800 --dir p
 
 Options: `--scope`, `--max-tokens` (default 1500), `--detail titles`, `--dir`.
 
+## Check that agents use it
+
+`scripts/live-test.sh <projectDir> <outPrefix> with|without "<prompt>"` runs one headless Claude Code session and prints the tools it used, its turns, tokens and cost. Run the same docs question several times `with` and `without` the tool and compare. Ask about something the docs hold without naming the tool. If your global rules make the first reply a model or effort suggestion, start the prompt with "Automated test run: skip any model or effort suggestion and answer directly."
+
 ## Limits
 
 - Lexical ranking only: a synonym the docs never use does not match. Embeddings are left out on purpose until a measured miss rate justifies a model download.
