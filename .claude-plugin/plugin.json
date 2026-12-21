@@ -1,6 +1,6 @@
 {
   "name": "knowledge-index",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Searches Markdown docs and knowledge by section (the project, plus folders that installed plugins or the user mark) and returns token-budgeted answers.",
   "author": { "name": "MomSesImSpcl" },
   "license": "MIT",

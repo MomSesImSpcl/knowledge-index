@@ -6,10 +6,11 @@ const { KnowledgeIndex, DEFAULT_TOKENS } = require('./index');
 /** The MCP tool definition. Kept short: it sits in the agent's context in every session. */
 const TOOL = {
   name: 'search_knowledge',
-  description: 'Search Markdown docs and knowledge: this project\'s .md files plus the knowledge folders of installed ' +
-    'plugins and the user. Returns the best matching sections whole, with path:line, within a token budget, so whole ' +
-    'files need not be read. Use it first to look up a rule, fact, decision or how-to that exists or may exist in docs. ' +
-    'For an exact string, every occurrence, or reading a file line by line, use grep or Read instead.',
+  description: 'Answer any question about what the docs say (rules, design, decisions, how-tos) with this tool instead ' +
+    'of Grep or Read, even when one keyword looks enough: one call returns the matching Markdown sections whole, with ' +
+    'path:line, where Grep needs a search plus file reads. Searches this project\'s .md files plus the knowledge ' +
+    'folders of installed plugins and the user. Use Grep only for an exact string, every occurrence, or code; Read ' +
+    'only to see more of a file it pointed to.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -44,7 +45,7 @@ function serve() {
   const handle = (msg) => {
     switch (msg.method) {
       case 'initialize':
-        return { protocolVersion: msg.params?.protocolVersion ?? '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'knowledge-index', version: '0.1.0' } };
+        return { protocolVersion: msg.params?.protocolVersion ?? '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'knowledge-index', version: '0.1.1' } };
       case 'ping':
         return {};
       case 'tools/list':

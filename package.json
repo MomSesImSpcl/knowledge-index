@@ -1,6 +1,6 @@
 {
   "name": "knowledge-index",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "MCP server that searches Markdown knowledge by section and returns token-budgeted answers.",
   "license": "MIT",
