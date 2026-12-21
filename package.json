@@ -1,0 +1,11 @@
+{
+  "name": "knowledge-index",
+  "version": "0.1.0",
+  "private": true,
+  "description": "MCP server that searches Markdown knowledge by section and returns token-budgeted answers.",
+  "license": "MIT",
+  "main": "src/main.js",
+  "bin": { "knowledge-index": "src/main.js" },
+  "engines": { "node": ">=18" },
+  "scripts": { "test": "node --test" }
+}

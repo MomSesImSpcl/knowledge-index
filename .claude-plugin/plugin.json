@@ -1,0 +1,15 @@
+{
+  "name": "knowledge-index",
+  "version": "0.1.0",
+  "description": "Searches Markdown docs and knowledge by section (the project, plus folders that installed plugins or the user mark) and returns token-budgeted answers.",
+  "author": { "name": "MomSesImSpcl" },
+  "license": "MIT",
+  "mcpServers": {
+    "knowledge-index": {
+      "command": "node",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/src/main.js"],
+      "alwaysLoad": true
+    }
+  },
+  "keywords": ["markdown", "search", "knowledge", "mcp", "context"]
+}
