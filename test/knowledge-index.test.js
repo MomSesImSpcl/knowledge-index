@@ -1,4 +1,4 @@
-// Tests for the section parser, collection discovery, budgeted search and the MCP server. Run: node --test
+// Tests for the section parsers, collection discovery, budgeted search and the MCP server. Run: node --test
 const test = require('node:test');
 const assert = require('node:assert');
 const fs = require('fs');
@@ -6,6 +6,8 @@ const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
 const { parseSections } = require('../src/markdown');
+const { parseRst, parseAsciidoc, parseHtml, parseText } = require('../src/formats');
+const { parsePdf } = require('../src/pdf');
 const { KnowledgeIndex, collections } = require('../src/index');
 
 /**
@@ -20,6 +22,43 @@ function tree(files) {
     fs.writeFileSync(path.join(root, rel), text);
   }
   return root;
+}
+
+/**
+ * Builds a small PDF: one page per text (one line of Helvetica) and flat outline entries.
+ * @param {string[]} pages The text of each page; empty for a blank page.
+ * @param {Array<{title: string, page: number, name?: string}>} marks Outline entries, at least one; pages count from 1.
+ * An entry with a name points at its page through a named destination.
+ * @returns {Buffer} The PDF bytes.
+ */
+function pdf(pages, marks) {
+  const objs = ['', '', '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>'];
+  const kids = [];
+  for (const text of pages) {
+    const content = text ? `BT /F1 12 Tf 72 720 Td (${text}) Tj ET` : '';
+    objs.push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents ${objs.length + 2} 0 R >>`);
+    kids.push(`${objs.length} 0 R`);
+    objs.push(`<< /Length ${content.length} >>\nstream\n${content}\nendstream`);
+  }
+  const root = objs.length + 1;
+  objs.push(`<< /Type /Outlines /First ${root + 1} 0 R /Last ${root + marks.length} 0 R /Count ${marks.length} >>`);
+  marks.forEach((m, i) => {
+    const links = (i ? ` /Prev ${root + i} 0 R` : '') + (i + 1 < marks.length ? ` /Next ${root + i + 2} 0 R` : '');
+    objs.push(`<< /Title (${m.title}) /Parent ${root} 0 R${links} /Dest ${m.name ? `/${m.name}` : `[${kids[m.page - 1]} /Fit]`} >>`);
+  });
+  const dests = marks.filter(m => m.name).map(m => `/${m.name} [${kids[m.page - 1]} /Fit]`).join(' ');
+  objs[0] = `<< /Type /Catalog /Pages 2 0 R /Outlines ${root} 0 R /Dests << ${dests} >> >>`;
+  objs[1] = `<< /Type /Pages /Kids [${kids.join(' ')}] /Count ${pages.length} >>`;
+  let out = '%PDF-1.4\n';
+  const offsets = objs.map((o, i) => {
+    const at = out.length;
+    out += `${i + 1} 0 obj\n${o}\nendobj\n`;
+    return at;
+  });
+  const xref = out.length;
+  out += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n${offsets.map(o => `${String(o).padStart(10, '0')} 00000 n \n`).join('')}`;
+  out += `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  return Buffer.from(out, 'latin1');
 }
 
 /**
@@ -64,13 +103,82 @@ test('parseSections splits on headings outside fences and keeps the heading trai
   assert.deepStrictEqual([s[1].line, s[1].endLine], [2, 3]);
 });
 
+test('parseRst splits on underlined and overlined titles, levels in order of first use', () => {
+  const s = parseRst('Intro text\n\n=====\nTitle\n=====\n\nlead\n\nSection A\n---------\na body\n\nSub\n~~~\nsub body\n\n' +
+    'Section B\n---------\nb\n\nnot a title\n--\n\n    indented\n    --------\n');
+  assert.deepStrictEqual(s.map(x => x.title), ['', 'Title', 'Section A', 'Sub', 'Section B']);
+  assert.deepStrictEqual(s[3].trail, ['Title', 'Section A', 'Sub']);
+  assert.deepStrictEqual(s[4].trail, ['Title', 'Section B']);
+  assert.match(s[4].text, /not a title\n--\n\n {4}indented/);
+  assert.deepStrictEqual([s[2].line, s[2].endLine, s[2].slug], [9, 11, 'section-a']);
+  assert.deepStrictEqual(parseRst('Doc\n===\nPart\n----\ntext\n').map(x => x.trail), [['Doc', 'Part']]);
+});
+
+test('parseAsciidoc splits on = and # titles outside delimited blocks', () => {
+  const s = parseAsciidoc('= Guide\n:toc:\n\nIntro.\n\n== Setup\nInstall it.\n\n----\n== not a title\n----\n\n' +
+    '=== Details\nMore.\n\n## Markdown style\nok\n');
+  assert.deepStrictEqual(s.map(x => x.title), ['Guide', 'Setup', 'Details', 'Markdown style']);
+  assert.match(s[1].text, /== not a title/);
+  assert.deepStrictEqual(s[2].trail, ['Guide', 'Setup', 'Details']);
+  assert.deepStrictEqual(s[3].trail, ['Guide', 'Markdown style']);
+  assert.deepStrictEqual([s[1].line, s[1].endLine], [6, 11]);
+});
+
+test('parseHtml splits on h1-h6 into text, drops scripts and menus, keeps source lines and relative links', () => {
+  const s = parseHtml('<!DOCTYPE html>\n<html><head><title>T</title><style>h1{}</style></head>\n<body><nav><h2>Menu</h2></nav>\n' +
+    '<h1 id="Top">Pooling &amp; reuse</h1>\n' +
+    '<p>Reuse <b>pooled</b> buffers.<br>See <a href="other.html#part">other</a>, <a href="https://x.y">web</a>.</p>\n' +
+    '<script>var h = "<h2>no</h2>";</script>\n<h2>Free&nbsp;lists</h2>\n<ul><li>one</li><li>two&#33;</li></ul>\n' +
+    '<h2><a name="x"></a>Empty</h2>\n</body></html>\n');
+  assert.deepStrictEqual(s.map(x => x.title), ['Pooling & reuse', 'Free lists']);
+  assert.strictEqual(s[0].text, 'Reuse pooled buffers.\nSee other, web.');
+  assert.deepStrictEqual([s[0].slug, s[0].line, s[0].endLine, s[0].links], ['top', 4, 5, ['other.html#part']]);
+  assert.deepStrictEqual([s[1].trail, s[1].text], [['Pooling & reuse', 'Free lists'], 'one\ntwo!']);
+});
+
+test('parseText keeps a text file as one section', () => {
+  assert.deepStrictEqual(parseText('Line one\n\nLine two\n\n').map(x => [x.title, x.line, x.endLine, x.text]),
+    [['', 1, 3, 'Line one\n\nLine two']]);
+  assert.deepStrictEqual(parseText(''), []);
+});
+
+test('parsePdf returns one section per page with text, titled by the outline', async () => {
+  const marks = [{ title: 'Pooling', page: 2 }, { title: 'Arenas', page: 4, name: 'arenas' }];
+  const s = await parsePdf(pdf(['Intro words', 'Pooling details here', '', 'Arena text', 'More arena text'], marks));
+  assert.deepStrictEqual(s.map(x => [x.trail, x.text, x.line, x.endLine, x.slug, x.unit]), [
+    [[], 'Intro words', 1, 1, 'page=1', 'page'],
+    [['Pooling'], 'Pooling details here', 2, 2, 'page=2', 'page'],
+    [['Arenas'], 'Arena text', 4, 4, 'page=4', 'page'],
+    [['Arenas'], 'More arena text', 5, 5, 'page=5', 'page'],
+  ]);
+});
+
+test('search lists every format through git and points PDF results at their page', async () => {
+  const project = tree({
+    '.gitignore': 'ignored.txt\n',
+    'ignored.txt': 'zebra pooling\n',
+    'docs/guide.rst': 'Guide\n=====\n\nThe zebra guide.\n',
+    'docs/page.html': '<h1>Zebra page</h1>\n<p>Zebra in HTML.</p>\n',
+    'docs/style.css': '/* zebra */\n',
+    'notes.txt': 'zebra notes\n',
+  });
+  fs.writeFileSync(path.join(project, 'docs/manual.pdf'), pdf(['Intro', 'Zebra pooling details'], [{ title: 'Pooling', page: 2 }]));
+  spawnSync('git', ['init', '-q'], { cwd: project });
+  process.env.CLAUDE_CONFIG_DIR = tree({});
+  const index = new KnowledgeIndex(project);
+  assert.match(await index.search('pooling details'), /^## Pooling\ndocs\/manual\.pdf page 2\nZebra pooling details\n/);
+  const out = await index.search('zebra', { detail: 'titles' });
+  for (const where of ['docs/guide.rst:1-4', 'docs/page.html:1-2', 'notes.txt:1-1', 'docs/manual.pdf page 2']) assert.ok(out.includes(where), where);
+  assert.doesNotMatch(out, /ignored\.txt|style\.css/);
+});
+
 test('collections find the project, the user marker and enabled plugins with markers only', () => {
   const project = tree({ 'README.md': '# Readme\nzebra\n' });
   process.env.CLAUDE_CONFIG_DIR = config(project);
   assert.deepStrictEqual(collections(project).map(c => c.name), ['project', 'user', 'good']);
 });
 
-test('search returns whole sections within the budget, titles past it, and linked sections', () => {
+test('search returns whole sections within the budget, titles past it, and linked sections', async () => {
   const big = 'zebra filler '.repeat(400);
   const project = tree({
     'docs/a.md': '# Alpha\n## Zebra crossing\nZebra rules: stop at the zebra. See [beta](b.md#details).\n',
@@ -79,35 +187,35 @@ test('search returns whole sections within the budget, titles past it, and linke
   });
   process.env.CLAUDE_CONFIG_DIR = tree({});
   const index = new KnowledgeIndex(project);
-  const out = index.search('zebra crossing', { maxTokens: 300 });
+  const out = await index.search('zebra crossing', { maxTokens: 300 });
   assert.match(out, /^## Alpha > Zebra crossing\ndocs\/a\.md:2-3\n/);
   assert.doesNotMatch(out, /filler/);
   assert.match(out, /- Big > Zebra essay: docs\/big\.md:2-3 \(~\d+ tokens\)/);
   assert.match(out, /See also[^]*Beta > Details: docs\/b\.md:2-3/);
-  assert.match(index.search('zebra', { detail: 'titles' }), /^Matches/);
-  assert.match(index.search('nothing-here-at-all'), /^No match/);
+  assert.match(await index.search('zebra', { detail: 'titles' }), /^Matches/);
+  assert.match(await index.search('nothing-here-at-all'), /^No match/);
 });
 
-test('scope limits results to one collection and exact identifiers rank first', () => {
+test('scope limits results to one collection and exact identifiers rank first', async () => {
   const project = tree({
     'a.md': '# Arrays\nA native array of items, native and array.\n',
     'b.md': '# Containers\nUse NativeArray here.\n',
   });
   process.env.CLAUDE_CONFIG_DIR = config(project);
   const index = new KnowledgeIndex(project);
-  assert.match(index.search('NativeArray'), /^## Containers/);
-  assert.match(index.search('zebra', { scope: 'good' }), /Pooling/);
-  assert.doesNotMatch(index.search('zebra', { scope: 'good' }), /Style/);
-  assert.match(index.search('zebra', { scope: 'nope' }), /^Unknown scope "nope"\. Scopes: project, user, good\./);
+  assert.match(await index.search('NativeArray'), /^## Containers/);
+  assert.match(await index.search('zebra', { scope: 'good' }), /Pooling/);
+  assert.doesNotMatch(await index.search('zebra', { scope: 'good' }), /Style/);
+  assert.match(await index.search('zebra', { scope: 'nope' }), /^Unknown scope "nope"\. Scopes: project, user, good\./);
 });
 
-test('index refreshes changed files between queries', () => {
+test('index refreshes changed files between queries', async () => {
   const project = tree({ 'a.md': '# A\nold words\n' });
   process.env.CLAUDE_CONFIG_DIR = tree({});
   const index = new KnowledgeIndex(project);
-  assert.match(index.search('old'), /old words/);
+  assert.match(await index.search('old'), /old words/);
   fs.writeFileSync(path.join(project, 'a.md'), '# A\nfresh content here\n');
-  assert.match(index.search('fresh'), /fresh content/);
+  assert.match(await index.search('fresh'), /fresh content/);
 });
 
 test('MCP server lists the tool and answers a call', () => {
@@ -123,6 +231,7 @@ test('MCP server lists the tool and answers a call', () => {
   });
   const replies = r.stdout.trim().split('\n').map(l => JSON.parse(l));
   assert.deepStrictEqual(replies.map(x => x.id), [1, 2, 3]);
+  assert.match(replies[0].result.instructions, /call search_knowledge first/);
   assert.strictEqual(replies[1].result.tools[0].name, 'search_knowledge');
   assert.match(replies[2].result.content[0].text, /^## Guide\na\.md:1-2\nHow to bake zebra bread\./);
 });

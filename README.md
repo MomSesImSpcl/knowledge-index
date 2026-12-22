@@ -1,19 +1,30 @@
 # knowledge-index
 
-An MCP server for coding agents (Claude Code, Codex) that searches Markdown knowledge by section and returns only the matching sections, within a token budget. The goal is less context and fewer tokens: the agent gets the three sections it needs instead of reading whole files.
+An MCP server for coding agents (Claude Code, Codex) that searches documentation by section (Markdown, reStructuredText, AsciiDoc, HTML, plain text and PDF) and returns only the matching sections, within a token budget. The goal is less context and fewer tokens: the agent gets the three sections it needs instead of reading whole files.
 
 - **One tool:** `search_knowledge(query, scope?, max_tokens?, detail?)`.
-- **Section results:** every heading starts a section. The best matches come back whole, with `path:line-endLine`. Matches past the budget come back as titles with line ranges, and sections the results link to come back as "See also" titles. A section is never cut in half.
+- **Section results:** every heading starts a section ([Formats](#formats) says what a section is in each format). The best matches come back whole, with `path:line-endLine`. Matches past the budget come back as titles with line ranges, and sections the results link to come back as "See also" titles. A section is never cut in half.
 - **Ranking:** BM25 over headings, file path and text. Headings count double, and identifiers such as `NativeArray` or `Loop.ExpectVectorized` get a boost when they match exactly.
-- **No setup, no models:** plain Node.js 18 or newer, no dependencies, no build step. Files are read at startup and re-read when they change.
+- **No setup, no models:** plain Node.js 18 or newer, no `npm install`, no build step. Files are read at startup and re-read when they change. PDF text comes from Mozilla's PDF.js, vendored in [vendor/unpdf](vendor/unpdf/README.md) and loaded only when a project has PDFs.
 
-The agent still uses grep and Read for exact strings, every occurrence or reading a file line by line. The tool description tells it which to use when.
+The agent still uses grep and Read for exact strings, every occurrence or reading a file line by line. The tool description tells it which to use when, and that grep cannot read PDFs.
+
+## Formats
+
+| Format | Extensions | A section is |
+| --- | --- | --- |
+| Markdown | `.md`, `.mdx`, `.markdown` | A `#` heading and its text |
+| reStructuredText | `.rst` | A title with an underline, or an overline and underline, and its text |
+| AsciiDoc | `.adoc` | A `==` (or `##`) title and its text; titles inside delimited blocks are text |
+| HTML | `.html`, `.htm` | An `h1` to `h6` heading and its text, tags removed; scripts, styles, the head and `nav` menus are dropped |
+| Plain text | `.txt` | The whole file |
+| PDF | `.pdf` | One page of the text layer, titled by the outline (bookmark) entry it falls under; results point at `path page n`, for the Read tool's `pages` option |
 
 ## What gets searched
 
 | Scope | What | How it is found |
 | --- | --- | --- |
-| `project` | Every `.md` file of the current project: files git tracks or would track (`.gitignore` honored), else a walk that skips hidden folders and build output | `CLAUDE_PROJECT_DIR`, else the working folder |
+| `project` | Every documentation file ([Formats](#formats)) of the current project: files git tracks or would track (`.gitignore` honored), else a walk that skips hidden folders and build output | `CLAUDE_PROJECT_DIR`, else the working folder |
 | `user` | Folders listed in `~/.claude/knowledge-index.json` | Marker file in the Claude Code configuration folder (`CLAUDE_CONFIG_DIR`, else `~/.claude`) |
 | plugin name | Folders listed in the plugin's `knowledge-index.json` | Every Claude Code plugin installed for this project or the user, unless disabled in settings |
 
@@ -67,7 +78,9 @@ Codex sees the `project` scope and the `user` marker. Plugin markers are found t
 
 ## Tell the agent when to use it
 
-The tool description already says when to use it. A line in your global rules (`CLAUDE.md`, `AGENTS.md`) makes it stick:
+Nothing to set up: at startup the server sends instructions saying to call `search_knowledge` first for doc questions, and Claude Code puts them in the agent's system prompt. The tool description says the same. In a test without any user or project rule about the tool, agents called it first for Markdown and PDF questions.
+
+If an agent still reaches for grep first, a line in your global rules (`CLAUDE.md`, `AGENTS.md`) helps:
 
 > To look up a rule, fact, decision or how-to that exists or may exist in docs, use `search_knowledge` first. For an exact string, every occurrence or reading a file line by line, use grep or Read. If the tool is missing, use grep and Read.
 
@@ -86,7 +99,11 @@ Options: `--scope`, `--max-tokens` (default 1500), `--detail titles`, `--dir`.
 ## Limits
 
 - Lexical ranking only: a synonym the docs never use does not match. Embeddings are left out on purpose until a measured miss rate justifies a model download.
-- Setext headings (`===` and `---` underlines) do not start sections.
+- Setext headings (`===` and `---` underlines) do not start sections in Markdown.
+- PDFs: only the text layer is read, so scanned pages without one are not searchable (no OCR). Encrypted PDFs are skipped. PDFs are parsed again each time the server starts, in the background: a 25-page manual took about a second.
+- HTML: menus that are not in a `nav` element are indexed with every page. Only common named entities (`&amp;`, `&nbsp;` and the like) and numeric ones are decoded.
+- Links in reStructuredText and AsciiDoc are not followed for "See also".
+- A `.txt` file is one section: a long one comes back as a title with its line range.
 - At most 5000 files per scope.
 - Tokens are estimated as characters divided by 4.
 
@@ -95,3 +112,5 @@ Options: `--scope`, `--max-tokens` (default 1500), `--detail titles`, `--dir`.
 ```
 node --test
 ```
+
+To update PDF.js, follow [vendor/unpdf/README.md](vendor/unpdf/README.md).

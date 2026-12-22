@@ -19,6 +19,7 @@ const LINK = /\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"]*")?\s*\)/g;
  * @property {number} endLine The 1-based last non-blank line of the section, inclusive.
  * @property {string} text The section body without its heading line, trimmed.
  * @property {string[]} links The relative link targets in the body, anchors included.
+ * @property {'page'} [unit] Set on PDF pages: `line` and `endLine` are then page numbers.
  */
 
 /**

@@ -1,11 +1,11 @@
-// Finds the Markdown files to search (the project, the user's marked folders, installed plugins' marked folders),
+// Finds the documentation files to search (the project, the user's marked folders, installed plugins' marked folders),
 // keeps their sections indexed between queries and assembles token-budgeted answers.
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
 const { Bm25, tokenize } = require('./bm25');
-const { parseSections } = require('./markdown');
+const { EXTENSIONS, parseFile } = require('./formats');
 
 /** The marker file a folder ships to have its knowledge indexed: `{ "folders": ["knowledge"] }`. */
 const MARKER = 'knowledge-index.json';
@@ -35,7 +35,7 @@ const MAX_SEE_ALSO = 8;
  * @typedef {object} Collection
  * @property {string} name `project`, `user` or a plugin name.
  * @property {string} root The folder its paths are relative to.
- * @property {string[]|null} folders The marked folders, or `null` for every Markdown file of the project.
+ * @property {string[]|null} folders The marked folders, or `null` for every documentation file of the project.
  */
 
 /**
@@ -125,8 +125,8 @@ function collections(projectDir) {
 }
 
 /**
- * Lists a collection's Markdown files: the marked folders, else the project's tracked and untracked-but-not-ignored
- * files from git, else a walk of the project. Marked folders outside the collection root are ignored.
+ * Lists a collection's documentation files ({@link EXTENSIONS}): the marked folders, else the project's tracked and
+ * untracked-but-not-ignored files from git, else a walk of the project. Marked folders outside the collection root are ignored.
  * @param {Collection} c The collection.
  * @returns {string[]} Absolute file paths, at most {@link MAX_FILES}.
  */
@@ -142,13 +142,13 @@ function listFiles(c) {
 }
 
 /**
- * Asks git for the Markdown files under a folder, which honors `.gitignore`. Starts a `git` process.
+ * Asks git for the documentation files under a folder, which honors `.gitignore`. Starts a `git` process.
  * @param {string} root The folder.
  * @returns {string[]|null} Absolute paths, or `null` when git lists none, the folder is not in a git repository or git is missing.
  */
 function gitFiles(root) {
   try {
-    const out = execFileSync('git', ['ls-files', '-co', '--exclude-standard', '-z', '--', '*.md'],
+    const out = execFileSync('git', ['ls-files', '-co', '--exclude-standard', '-z', '--', ...EXTENSIONS.map(e => `*${e}`)],
       { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 10000, maxBuffer: 64 << 20 });
     const files = out.split('\0').filter(Boolean).map(f => path.join(root, f));
     // None can mean the folder is ignored by an enclosing repository (a plugin cache inside ~/.claude): walk it.
@@ -159,7 +159,7 @@ function gitFiles(root) {
 }
 
 /**
- * Walks a folder for Markdown files, skipping hidden entries and {@link SKIP_DIRS}.
+ * Walks a folder for documentation files, skipping hidden entries and {@link SKIP_DIRS}.
  * @param {string} dir The folder.
  * @param {string[]} [out] The list to append to.
  * @returns {string[]} Absolute file paths; stops growing past {@link MAX_FILES}.
@@ -171,7 +171,7 @@ function walk(dir, out = []) {
     if (out.length >= MAX_FILES) break;
     if (item.name.startsWith('.')) continue;
     const full = path.join(dir, item.name);
-    if (item.isDirectory()) { if (!SKIP_DIRS.has(item.name)) walk(full, out); } else if (/\.md$/i.test(item.name)) out.push(full);
+    if (item.isDirectory()) { if (!SKIP_DIRS.has(item.name)) walk(full, out); } else if (EXTENSIONS.includes(path.extname(item.name).toLowerCase())) out.push(full);
   }
   return out;
 }
@@ -185,7 +185,7 @@ function identifiers(query) {
   return (query.match(/[A-Za-z_][\w.]*/g) ?? []).filter(w => w.length >= 3 && /[a-z][A-Z]|[\w][._][\w]/.test(w));
 }
 
-/** Searchable Markdown knowledge of one project, refreshed from disk before every query. */
+/** Searchable documentation of one project, refreshed from disk before every query. */
 class KnowledgeIndex {
   /**
    * Creates an empty index; files are read on the first {@link KnowledgeIndex#search}.
@@ -202,13 +202,26 @@ class KnowledgeIndex {
     this.collections = [];
     /** @type {Bm25|null} The ranking over {@link KnowledgeIndex#entries}. */
     this.bm25 = null;
+    /** @type {Promise<void>} The last queued refresh; refreshes run one at a time. */
+    this.queue = Promise.resolve();
   }
 
   /**
    * Re-lists every collection and re-parses files whose size or modification time changed; rebuilds the ranking only
-   * when something changed. Reads files and may start a `git` process.
+   * when something changed. Waits for a refresh already running. Reads files and may start a `git` process.
+   * @returns {Promise<void>} Settles when the index is current.
    */
   refresh() {
+    const run = this.queue.then(() => this.load());
+    this.queue = run.catch(() => {});
+    return run;
+  }
+
+  /**
+   * Does the work of {@link KnowledgeIndex#refresh}; never runs twice at once.
+   * @returns {Promise<void>} Settles when the index is current.
+   */
+  async load() {
     const cols = collections(this.projectDir);
     let changed = !this.bm25 || JSON.stringify(cols) !== JSON.stringify(this.collections);
     const fresh = new Map();
@@ -221,7 +234,7 @@ class KnowledgeIndex {
         let f = this.files.get(file);
         if (!f || f.mtimeMs !== st.mtimeMs || f.size !== st.size) {
           changed = true;
-          try { f = { mtimeMs: st.mtimeMs, size: st.size, sections: parseSections(fs.readFileSync(file, 'utf8')) }; } catch { continue; }
+          try { f = { mtimeMs: st.mtimeMs, size: st.size, sections: await parseFile(file, fs.readFileSync(file)) }; } catch { continue; }
         }
         fresh.set(file, f);
         owner.set(file, c);
@@ -236,7 +249,7 @@ class KnowledgeIndex {
     // Headings count twice and the file path once, so a heading match outranks a passing mention in a body.
     this.bm25 = new Bm25(this.entries.map((e) => {
       const trail = e.trail.join(' ');
-      return tokenize(`${trail} ${trail} ${path.relative(e.collection.root, e.file).replace(/\.md$/i, '')} ${e.text}`);
+      return tokenize(`${trail} ${trail} ${path.relative(e.collection.root, e.file).replace(/\.[^.\\/]+$/, '')} ${e.text}`);
     }));
   }
 
@@ -248,10 +261,10 @@ class KnowledgeIndex {
    * @param {string} [options.scope] Only this collection: `project`, `user` or a plugin name.
    * @param {number} [options.maxTokens] The approximate answer size in tokens; default {@link DEFAULT_TOKENS}.
    * @param {'sections'|'titles'} [options.detail] `titles` lists matches without their text.
-   * @returns {string} The answer text, or a message saying nothing matched.
+   * @returns {Promise<string>} The answer text, or a message saying nothing matched.
    */
-  search(query, { scope, maxTokens = DEFAULT_TOKENS, detail = 'sections' } = {}) {
-    this.refresh();
+  async search(query, { scope, maxTokens = DEFAULT_TOKENS, detail = 'sections' } = {}) {
+    await this.refresh();
     const names = this.collections.map(c => c.name);
     if (scope && !names.includes(scope)) return `Unknown scope "${scope}". Scopes: ${names.join(', ')}.`;
     const ids = identifiers(query);
@@ -325,11 +338,11 @@ class KnowledgeIndex {
   /**
    * Where a section is, ready for the Read tool: project files relative to the project, others absolute.
    * @param {Entry} e The section.
-   * @returns {string} `path:line-endLine`, with forward slashes.
+   * @returns {string} `path:line-endLine`, or `path page n` for a PDF page, with forward slashes.
    */
   where(e) {
-    const file = e.collection.name === 'project' ? path.relative(this.projectDir, e.file) : e.file;
-    return `${file.replace(/\\/g, '/')}:${e.line}-${e.endLine}`;
+    const file = (e.collection.name === 'project' ? path.relative(this.projectDir, e.file) : e.file).replace(/\\/g, '/');
+    return e.unit === 'page' ? `${file} page ${e.line}` : `${file}:${e.line}-${e.endLine}`;
   }
 }
 

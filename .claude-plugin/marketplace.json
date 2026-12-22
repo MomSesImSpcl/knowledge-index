@@ -1,14 +1,14 @@
 {
   "name": "knowledge-index",
   "owner": { "name": "MomSesImSpcl", "url": "https://github.com/MomSesImSpcl" },
-  "description": "Markdown knowledge search for coding agents.",
+  "description": "Documentation search for coding agents: Markdown, reStructuredText, AsciiDoc, HTML, text and PDF.",
   "plugins": [
     {
       "name": "knowledge-index",
       "source": "./",
-      "description": "Searches Markdown docs and knowledge by section and returns token-budgeted answers.",
+      "description": "Searches docs and knowledge (Markdown, reStructuredText, AsciiDoc, HTML, text, PDF) by section and returns token-budgeted answers.",
       "category": "development",
-      "tags": ["markdown", "search", "knowledge", "mcp"]
+      "tags": ["markdown", "pdf", "html", "docs", "search", "knowledge", "mcp"]
     }
   ]
 }
