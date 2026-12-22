@@ -7,10 +7,10 @@ const { KnowledgeIndex, DEFAULT_TOKENS } = require('./index');
 const TOOL = {
   name: 'search_knowledge',
   description: 'Answer any question about what the docs say (rules, design, decisions, how-tos) with this tool instead ' +
-    'of Grep or Read, even when one keyword looks enough: one call returns the matching Markdown sections whole, with ' +
-    'path:line, where Grep needs a search plus file reads. Searches this project\'s .md files plus the knowledge ' +
-    'folders of installed plugins and the user. Use Grep only for an exact string, every occurrence, or code; Read ' +
-    'only to see more of a file it pointed to.',
+    'of Grep or Read, even when one keyword looks enough: one call returns the matching doc sections whole, with ' +
+    'path:line, where Grep needs a search plus file reads. Searches this project\'s docs (.md, .rst, .adoc, .html, ' +
+    '.txt, and .pdf, which Grep cannot read) plus the knowledge folders of installed plugins and the user. Use Grep ' +
+    'only for an exact string, every occurrence, or code; Read only to see more of a file it pointed to.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -27,7 +27,7 @@ const TOOL = {
  * Runs one search for a tool call or the command line.
  * @param {KnowledgeIndex} index The project's index.
  * @param {object} args The tool arguments: `query`, optional `scope`, `max_tokens`, `detail`.
- * @returns {string} The answer text.
+ * @returns {Promise<string>} The answer text.
  */
 function run(index, args) {
   const maxTokens = Math.min(20000, Math.max(200, Number(args.max_tokens) || DEFAULT_TOKENS));
@@ -39,13 +39,15 @@ function run(index, args) {
  * working directory. Indexes the project in the background at startup so the first query rarely waits.
  */
 function serve() {
+  // stdout carries the protocol: library logging goes to stderr.
+  console.log = console.info = console.debug = console.error;
   const index = new KnowledgeIndex(process.env.CLAUDE_PROJECT_DIR || process.cwd());
-  setImmediate(() => { try { index.refresh(); } catch { /* The first query refreshes again and reports the error. */ } });
+  index.refresh().catch(() => { /* The first query refreshes again and reports the error. */ });
   const send = (msg) => process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', ...msg })}\n`);
   const handle = (msg) => {
     switch (msg.method) {
       case 'initialize':
-        return { protocolVersion: msg.params?.protocolVersion ?? '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'knowledge-index', version: '0.1.1' } };
+        return { protocolVersion: msg.params?.protocolVersion ?? '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'knowledge-index', version: '0.2.0' } };
       case 'ping':
         return {};
       case 'tools/list':
@@ -54,7 +56,7 @@ function serve() {
         if (msg.params?.name !== TOOL.name) throw Object.assign(new Error(`Unknown tool ${msg.params?.name}`), { code: -32602 });
         const args = msg.params.arguments ?? {};
         if (!String(args.query ?? '').trim()) return { content: [{ type: 'text', text: 'Give a query.' }], isError: true };
-        return { content: [{ type: 'text', text: run(index, args) }] };
+        return run(index, args).then(text => ({ content: [{ type: 'text', text }] }));
       }
       default:
         throw Object.assign(new Error(`Method not found: ${msg.method}`), { code: -32601 });
@@ -71,7 +73,10 @@ function serve() {
       let msg;
       try { msg = JSON.parse(line); } catch { send({ id: null, error: { code: -32700, message: 'Parse error' } }); continue; }
       if (msg.id === undefined) continue; // Notifications (initialized, cancelled) need no answer.
-      try { send({ id: msg.id, result: handle(msg) }); } catch (e) { send({ id: msg.id, error: { code: e.code ?? -32603, message: e.message } }); }
+      // Answers go out as they finish, so a slow search does not hold up a ping.
+      new Promise(resolve => resolve(handle(msg))).then(
+        result => send({ id: msg.id, result }),
+        e => send({ id: msg.id, error: { code: e.code ?? -32603, message: e.message } }));
     }
   });
 }
@@ -96,7 +101,9 @@ function parseArgs(argv) {
 if (require.main === module) {
   const { cmd, args, dir } = parseArgs(process.argv.slice(2));
   if (!cmd) serve();
-  else if (cmd === 'search' && args.query) console.log(run(new KnowledgeIndex(dir), args));
+  else if (cmd === 'search' && args.query) {
+    run(new KnowledgeIndex(dir), args).then(console.log, (e) => { console.error(e); process.exitCode = 1; });
+  }
   else {
     console.error('Usage: node main.js                (MCP server)\n       node main.js search "<query>" [--scope s] [--max-tokens n] [--detail titles] [--dir projectDir]');
     process.exitCode = 2;
