@@ -133,9 +133,19 @@ Steps for an agent; run commands from the project root and stop if one fails.
 
 ### When agents use them
 
-Diagnostics need no action: Claude Code sends them to the agent after each edit. The `LSP` tool is one the agent must choose, and Claude Code may load it only on demand, so a line in the project's `AGENTS.md` or `CLAUDE.md` helps, for example:
+Nothing to set up. Claude Code sends diagnostics to the agent after each edit. For lookups, each plugin's `SessionStart` hook (`hooks/hooks.json`) tells the agent that its files have the `LSP` tool, how to load it when Claude Code defers it, and when it beats text search: a name that also appears in comments, strings or other types, overloads, what a rename or signature change affects, or the type of an expression. For a name grep finds cleanly, the agent stays with Grep.
 
-> To find where a symbol is defined or used, or what a change affects, use the `LSP` tool before text search.
+Measured in headless Claude Code on a small Unity project (8 C# files, with Unity's generated `.csproj`), with no user or project rule about the tool:
+
+| Hint | "Where is class X used?" | "Which code calls X's methods?" | "What must change if I swap a constructor's parameters?" |
+| --- | --- | --- | --- |
+| None | Grep 3/3, 2 turns, $0.13 | Grep 2/2, 3 turns, $0.17 | not run |
+| "Use LSP before Grep" | LSP 3/3, 4 turns, $0.20 | LSP 1/2, 4-6 turns, $0.22 | not run |
+| When text search falls short (shipped) | Grep 2/2, 2 turns, $0.13 | Grep 2/2, 3 turns, $0.15 | LSP 1/2, 3 turns, $0.15 |
+
+All answers listed the same lines. On a project this small, grep is enough for clean names, so the shipped hint keeps those lookups as cheap as without it. Larger projects, with more shared names, were not measured.
+
+csharp-ls needs a `.csproj` or `.sln`. Unity generates them in the project root, but they are gitignored, so a fresh clone or a git worktree has none until the Unity Editor (or Assets > Open C# Project) generates them. Without them, every `LSP` call fails and the agent falls back to Grep.
 
 ### Moving from code-intel
 

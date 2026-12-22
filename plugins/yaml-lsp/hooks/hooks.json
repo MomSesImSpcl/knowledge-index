@@ -1,0 +1,15 @@
+{
+  "description": "Tells the agent at session start that YAML files have the LSP tool.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "echo 'YAML files have a language server through the LSP tool (if it is not loaded, load it with ToolSearch \"select:LSP\"). Use it where text search falls short: a name that also appears in comments, strings or other types, overloads, what a rename or signature change affects, or the type of an expression. For a name grep finds cleanly, Grep is enough.'"
+          }
+        ]
+      }
+    ]
+  }
+}
