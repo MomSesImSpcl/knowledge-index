@@ -231,6 +231,7 @@ test('MCP server lists the tool and answers a call', () => {
   });
   const replies = r.stdout.trim().split('\n').map(l => JSON.parse(l));
   assert.deepStrictEqual(replies.map(x => x.id), [1, 2, 3]);
+  assert.match(replies[0].result.instructions, /call search_knowledge first/);
   assert.strictEqual(replies[1].result.tools[0].name, 'search_knowledge');
   assert.match(replies[2].result.content[0].text, /^## Guide\na\.md:1-2\nHow to bake zebra bread\./);
 });

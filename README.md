@@ -78,7 +78,9 @@ Codex sees the `project` scope and the `user` marker. Plugin markers are found t
 
 ## Tell the agent when to use it
 
-The tool description already says when to use it. A line in your global rules (`CLAUDE.md`, `AGENTS.md`) makes it stick:
+Nothing to set up: at startup the server sends instructions saying to call `search_knowledge` first for doc questions, and Claude Code puts them in the agent's system prompt. The tool description says the same. In a test without any user or project rule about the tool, agents called it first for Markdown and PDF questions.
+
+If an agent still reaches for grep first, a line in your global rules (`CLAUDE.md`, `AGENTS.md`) helps:
 
 > To look up a rule, fact, decision or how-to that exists or may exist in docs, use `search_knowledge` first. For an exact string, every occurrence or reading a file line by line, use grep or Read. If the tool is missing, use grep and Read.
 

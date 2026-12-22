@@ -24,6 +24,15 @@ const TOOL = {
 };
 
 /**
+ * The server instructions, sent at initialization. Claude Code puts them in the agent's system prompt, so an agent
+ * picks the tool for doc questions on its own, without a rule in the user's or the project's CLAUDE.md.
+ */
+const INSTRUCTIONS = 'To look up a rule, fact, decision or how-to that exists or may exist in this project\'s docs ' +
+  '(.md, .rst, .adoc, .html, .txt, .pdf) or in the knowledge of installed plugins, call search_knowledge first, ' +
+  'before Grep, Glob or Read. Use Grep only for an exact string, every occurrence, or code; Read only to see more of ' +
+  'a file search_knowledge pointed to.';
+
+/**
  * Runs one search for a tool call or the command line.
  * @param {KnowledgeIndex} index The project's index.
  * @param {object} args The tool arguments: `query`, optional `scope`, `max_tokens`, `detail`.
@@ -47,7 +56,7 @@ function serve() {
   const handle = (msg) => {
     switch (msg.method) {
       case 'initialize':
-        return { protocolVersion: msg.params?.protocolVersion ?? '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'knowledge-index', version: '0.2.0' } };
+        return { protocolVersion: msg.params?.protocolVersion ?? '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'knowledge-index', version: '0.2.0' }, instructions: INSTRUCTIONS };
       case 'ping':
         return {};
       case 'tools/list':
@@ -110,4 +119,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { TOOL, run };
+module.exports = { TOOL, INSTRUCTIONS, run };
