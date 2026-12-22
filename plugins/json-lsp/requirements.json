@@ -1,0 +1,8 @@
+{
+  "command": "vscode-json-language-server",
+  "install": {
+    "windows": "npm install -g vscode-langservers-extracted",
+    "macos": "npm install -g vscode-langservers-extracted",
+    "linux": "npm install -g vscode-langservers-extracted"
+  }
+}

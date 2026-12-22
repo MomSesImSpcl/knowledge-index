@@ -1,7 +1,7 @@
 {
   "name": "knowledge-index",
   "owner": { "name": "MomSesImSpcl", "url": "https://github.com/MomSesImSpcl" },
-  "description": "Documentation search for coding agents: Markdown, reStructuredText, AsciiDoc, HTML, text and PDF.",
+  "description": "Lookup tools for coding agents: documentation search (Markdown, reStructuredText, AsciiDoc, HTML, text, PDF) and language servers (C#, Markdown, JSON, YAML).",
   "plugins": [
     {
       "name": "knowledge-index",
@@ -9,6 +9,10 @@
       "description": "Searches docs and knowledge (Markdown, reStructuredText, AsciiDoc, HTML, text, PDF) by section and returns token-budgeted answers.",
       "category": "development",
       "tags": ["markdown", "pdf", "html", "docs", "search", "knowledge", "mcp"]
-    }
+    },
+    { "name": "csharp-lsp", "source": "./plugins/csharp-lsp", "description": "C# language server (csharp-ls)", "category": "development", "tags": ["lsp", "csharp"] },
+    { "name": "markdown-lsp", "source": "./plugins/markdown-lsp", "description": "Markdown language server (marksman)", "category": "development", "tags": ["lsp", "markdown"] },
+    { "name": "json-lsp", "source": "./plugins/json-lsp", "description": "JSON language server (vscode-json-language-server)", "category": "development", "tags": ["lsp", "json"] },
+    { "name": "yaml-lsp", "source": "./plugins/yaml-lsp", "description": "YAML language server (yaml-language-server)", "category": "development", "tags": ["lsp", "yaml"] }
   ]
 }

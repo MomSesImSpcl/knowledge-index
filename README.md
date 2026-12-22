@@ -1,5 +1,7 @@
 # knowledge-index
 
+Lookup tools for coding agents, in one Claude Code plugin marketplace: the `knowledge-index` doc search below, and optional [language server plugins](#language-servers) for C#, Markdown, JSON and YAML.
+
 An MCP server for coding agents (Claude Code, Codex) that searches documentation by section (Markdown, reStructuredText, AsciiDoc, HTML, plain text and PDF) and returns only the matching sections, within a token budget. The goal is less context and fewer tokens: the agent gets the three sections it needs instead of reading whole files.
 
 - **One tool:** `search_knowledge(query, scope?, max_tokens?, detail?)`.
@@ -95,6 +97,59 @@ Options: `--scope`, `--max-tokens` (default 1500), `--detail titles`, `--dir`.
 ## Check that agents use it
 
 `scripts/live-test.sh <projectDir> <outPrefix> with|without "<prompt>"` runs one headless Claude Code session and prints the tools it used, its turns, tokens and cost. Run the same docs question several times `with` and `without` the tool and compare. Ask about something the docs hold without naming the tool. If your global rules make the first reply a model or effort suggestion, start the prompt with "Automated test run: skip any model or effort suggestion and answer directly."
+
+## Language servers
+
+Optional plugins in the same marketplace, one per language. They give Claude Code's `LSP` tool (go to definition, find references, hover, symbols) and send compiler diagnostics to the agent after each edit. They only configure Claude Code: each server must be installed and on `PATH`. They moved here from the `code-intel` repository.
+
+| Plugin | Server | Files | Needs |
+| --- | --- | --- | --- |
+| `csharp-lsp` | csharp-ls | `.cs` | .NET SDK |
+| `markdown-lsp` | marksman | `.md`, `.markdown` | winget, brew or snap |
+| `json-lsp` | vscode-json-language-server | `.json` | Node.js (npm) |
+| `yaml-lsp` | yaml-language-server | `.yaml`, `.yml` | Node.js (npm) |
+
+Each plugin's `requirements.json` holds its server command and the install command per OS.
+
+### Add them to a project
+
+Steps for an agent; run commands from the project root and stop if one fails.
+
+1. **Pick the plugins** whose files the project has (table above).
+2. **Edit the project's `.claude/settings.json`** (create it if missing). Merge, do not overwrite existing keys. One line per picked plugin:
+   ```json
+   {
+     "extraKnownMarketplaces": {
+       "knowledge-index": { "source": { "source": "github", "repo": "MomSesImSpcl/knowledge-index" } }
+     },
+     "enabledPlugins": {
+       "csharp-lsp@knowledge-index": true
+     }
+   }
+   ```
+3. **Install the servers** with PowerShell 7, from a clone of this repository: `pwsh <knowledge-index>/setup-lsp.ps1 -RepoPath .`. It installs only servers not yet on `PATH`. Open a new shell afterwards so `PATH` updates.
+4. **Check:** `pwsh <knowledge-index>/setup-lsp.ps1 -RepoPath . -Check` must print `ok` for every plugin and exit 0.
+5. **Install the plugins in Claude Code:** `claude plugin marketplace add MomSesImSpcl/knowledge-index`, then `claude plugin install <plugin>@knowledge-index` for each. Restart Claude Code in the project and accept the workspace trust prompt.
+
+### When agents use them
+
+Nothing to set up. Claude Code sends diagnostics to the agent after each edit. For lookups, each plugin's `SessionStart` hook (`hooks/hooks.json`) tells the agent that its files have the `LSP` tool, how to load it when Claude Code defers it, and when it beats text search: a name that also appears in comments, strings or other types, overloads, what a rename or signature change affects, or the type of an expression. For a name grep finds cleanly, the agent stays with Grep.
+
+Measured in headless Claude Code on a small Unity project (8 C# files, with Unity's generated `.csproj`), with no user or project rule about the tool:
+
+| Hint | "Where is class X used?" | "Which code calls X's methods?" | "What must change if I swap a constructor's parameters?" |
+| --- | --- | --- | --- |
+| None | Grep 3/3, 2 turns, $0.13 | Grep 2/2, 3 turns, $0.17 | not run |
+| "Use LSP before Grep" | LSP 3/3, 4 turns, $0.20 | LSP 1/2, 4-6 turns, $0.22 | not run |
+| When text search falls short (shipped) | Grep 2/2, 2 turns, $0.13 | Grep 2/2, 3 turns, $0.15 | LSP 1/2, 3 turns, $0.15 |
+
+All answers listed the same lines. On a project this small, grep is enough for clean names, so the shipped hint keeps those lookups as cheap as without it. Larger projects, with more shared names, were not measured.
+
+csharp-ls needs a `.csproj` or `.sln`. Unity generates them in the project root, but they are gitignored, so a fresh clone or a git worktree has none until the Unity Editor (or Assets > Open C# Project) generates them. Without them, every `LSP` call fails and the agent falls back to Grep.
+
+### Moving from code-intel
+
+Replace `code-intel` with `knowledge-index` in `extraKnownMarketplaces` and in each `<plugin>@code-intel` entry, then `claude plugin install <plugin>@knowledge-index` and `claude plugin uninstall <plugin>@code-intel`. `setup-lsp.ps1` reads both names.
 
 ## Limits
 

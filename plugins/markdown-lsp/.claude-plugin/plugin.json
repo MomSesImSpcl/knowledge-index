@@ -1,0 +1,8 @@
+{
+  "name": "markdown-lsp",
+  "version": "1.0.0",
+  "description": "Markdown language server (marksman)",
+  "author": {
+    "name": "MomSesImSpcl"
+  }
+}

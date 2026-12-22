@@ -1,0 +1,8 @@
+{
+  "command": "yaml-language-server",
+  "install": {
+    "windows": "npm install -g yaml-language-server",
+    "macos": "npm install -g yaml-language-server",
+    "linux": "npm install -g yaml-language-server"
+  }
+}

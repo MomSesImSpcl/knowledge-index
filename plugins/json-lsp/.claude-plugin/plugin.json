@@ -1,0 +1,8 @@
+{
+  "name": "json-lsp",
+  "version": "1.0.0",
+  "description": "JSON language server (vscode-json-language-server)",
+  "author": {
+    "name": "MomSesImSpcl"
+  }
+}
