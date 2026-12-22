@@ -1,0 +1,8 @@
+{
+  "name": "csharp-lsp",
+  "version": "1.0.0",
+  "description": "C# language server (csharp-ls)",
+  "author": {
+    "name": "MomSesImSpcl"
+  }
+}

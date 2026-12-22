@@ -1,0 +1,8 @@
+{
+  "command": "marksman",
+  "install": {
+    "windows": "winget install -e --id Artempyanykh.Marksman",
+    "macos": "brew install marksman",
+    "linux": "sudo snap install marksman"
+  }
+}

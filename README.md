@@ -1,5 +1,7 @@
 # knowledge-index
 
+Lookup tools for coding agents, in one Claude Code plugin marketplace: the `knowledge-index` doc search below, and optional [language server plugins](#language-servers) for C#, Markdown, JSON and YAML.
+
 An MCP server for coding agents (Claude Code, Codex) that searches documentation by section (Markdown, reStructuredText, AsciiDoc, HTML, plain text and PDF) and returns only the matching sections, within a token budget. The goal is less context and fewer tokens: the agent gets the three sections it needs instead of reading whole files.
 
 - **One tool:** `search_knowledge(query, scope?, max_tokens?, detail?)`.
@@ -95,6 +97,49 @@ Options: `--scope`, `--max-tokens` (default 1500), `--detail titles`, `--dir`.
 ## Check that agents use it
 
 `scripts/live-test.sh <projectDir> <outPrefix> with|without "<prompt>"` runs one headless Claude Code session and prints the tools it used, its turns, tokens and cost. Run the same docs question several times `with` and `without` the tool and compare. Ask about something the docs hold without naming the tool. If your global rules make the first reply a model or effort suggestion, start the prompt with "Automated test run: skip any model or effort suggestion and answer directly."
+
+## Language servers
+
+Optional plugins in the same marketplace, one per language. They give Claude Code's `LSP` tool (go to definition, find references, hover, symbols) and send compiler diagnostics to the agent after each edit. They only configure Claude Code: each server must be installed and on `PATH`. They moved here from the `code-intel` repository.
+
+| Plugin | Server | Files | Needs |
+| --- | --- | --- | --- |
+| `csharp-lsp` | csharp-ls | `.cs` | .NET SDK |
+| `markdown-lsp` | marksman | `.md`, `.markdown` | winget, brew or snap |
+| `json-lsp` | vscode-json-language-server | `.json` | Node.js (npm) |
+| `yaml-lsp` | yaml-language-server | `.yaml`, `.yml` | Node.js (npm) |
+
+Each plugin's `requirements.json` holds its server command and the install command per OS.
+
+### Add them to a project
+
+Steps for an agent; run commands from the project root and stop if one fails.
+
+1. **Pick the plugins** whose files the project has (table above).
+2. **Edit the project's `.claude/settings.json`** (create it if missing). Merge, do not overwrite existing keys. One line per picked plugin:
+   ```json
+   {
+     "extraKnownMarketplaces": {
+       "knowledge-index": { "source": { "source": "github", "repo": "MomSesImSpcl/knowledge-index" } }
+     },
+     "enabledPlugins": {
+       "csharp-lsp@knowledge-index": true
+     }
+   }
+   ```
+3. **Install the servers** with PowerShell 7, from a clone of this repository: `pwsh <knowledge-index>/setup-lsp.ps1 -RepoPath .`. It installs only servers not yet on `PATH`. Open a new shell afterwards so `PATH` updates.
+4. **Check:** `pwsh <knowledge-index>/setup-lsp.ps1 -RepoPath . -Check` must print `ok` for every plugin and exit 0.
+5. **Install the plugins in Claude Code:** `claude plugin marketplace add MomSesImSpcl/knowledge-index`, then `claude plugin install <plugin>@knowledge-index` for each. Restart Claude Code in the project and accept the workspace trust prompt.
+
+### When agents use them
+
+Diagnostics need no action: Claude Code sends them to the agent after each edit. The `LSP` tool is one the agent must choose, and Claude Code may load it only on demand, so a line in the project's `AGENTS.md` or `CLAUDE.md` helps, for example:
+
+> To find where a symbol is defined or used, or what a change affects, use the `LSP` tool before text search.
+
+### Moving from code-intel
+
+Replace `code-intel` with `knowledge-index` in `extraKnownMarketplaces` and in each `<plugin>@code-intel` entry, then `claude plugin install <plugin>@knowledge-index` and `claude plugin uninstall <plugin>@code-intel`. `setup-lsp.ps1` reads both names.
 
 ## Limits
 

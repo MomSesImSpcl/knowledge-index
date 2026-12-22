@@ -1,0 +1,8 @@
+{
+  "name": "yaml-lsp",
+  "version": "1.0.0",
+  "description": "YAML language server (yaml-language-server)",
+  "author": {
+    "name": "MomSesImSpcl"
+  }
+}

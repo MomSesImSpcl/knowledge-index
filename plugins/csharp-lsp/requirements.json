@@ -1,0 +1,8 @@
+{
+  "command": "csharp-ls",
+  "install": {
+    "windows": "dotnet tool install -g csharp-ls",
+    "macos": "dotnet tool install -g csharp-ls",
+    "linux": "dotnet tool install -g csharp-ls"
+  }
+}
