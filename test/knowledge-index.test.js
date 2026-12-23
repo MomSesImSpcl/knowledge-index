@@ -8,7 +8,7 @@ const { spawnSync } = require('child_process');
 const { parseSections } = require('../src/markdown');
 const { parseRst, parseAsciidoc, parseHtml, parseText } = require('../src/formats');
 const { parsePdf } = require('../src/pdf');
-const { KnowledgeIndex, collections } = require('../src/index');
+const { KnowledgeIndex, collections, listFiles } = require('../src/index');
 const { unityDocs } = require('../src/unity');
 
 /**
@@ -193,6 +193,21 @@ test('search lists every format through git and points PDF results at their page
   const out = await index.search('zebra', { detail: 'titles' });
   for (const where of ['docs/guide.rst:1-4', 'docs/page.html:1-2', 'notes.txt:1-1', 'docs/manual.pdf page 2']) assert.ok(out.includes(where), where);
   assert.doesNotMatch(out, /ignored\.txt|style\.css/);
+});
+
+test('docs in git submodules belong to the project, paths outside it do not', () => {
+  const root = tree({
+    'main/.gitmodules': '[submodule "lib"]\n\tpath = External/lib\n\turl = x\n[submodule "missing"]\n\tpath = External/missing\n' +
+      '[submodule "out"]\n\tpath = ../other\n[submodule "self"]\n\tpath = .\n',
+    'main/own.md': '# Own\nzebra\n',
+    'main/External/lib/.gitignore': 'skip.md\n',
+    'main/External/lib/lib.md': '# Lib\nzebra\n',
+    'main/External/lib/skip.md': '# Skip\nzebra\n',
+    'other/other.md': '# Other\nzebra\n',
+  });
+  for (const repo of ['main', 'main/External/lib', 'other']) spawnSync('git', ['init', '-q'], { cwd: path.join(root, repo) });
+  const files = listFiles({ name: 'project', root: path.join(root, 'main'), folders: null });
+  assert.deepStrictEqual(files.map(f => path.basename(f)), ['own.md', 'lib.md']);
 });
 
 test('collections find the project, the user marker and enabled plugins with markers only', () => {

@@ -6,7 +6,7 @@ const path = require('path');
 const { execFileSync } = require('child_process');
 const { Bm25, tokenize } = require('./bm25');
 const { EXTENSIONS, parseFile } = require('./formats');
-const { UnityPages, packageCache, readJson, unityDocs } = require('./unity');
+const { UnityPages, packageCache, readJson, readText, unityDocs } = require('./unity');
 
 /** The marker file a folder ships to have its knowledge indexed: `{ "folders": ["knowledge"] }`. */
 const MARKER = 'knowledge-index.json';
@@ -129,6 +129,17 @@ function collections(projectDir) {
 }
 
 /**
+ * Tells whether a path is a folder or a path inside it.
+ * @param {string} root The folder.
+ * @param {string} p The absolute path.
+ * @returns {boolean} False for anything outside.
+ */
+function inside(root, p) {
+  const rel = path.relative(root, p);
+  return !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+/**
  * Lists a collection's documentation files ({@link EXTENSIONS}): the marked folders, else the project's tracked and
  * untracked-but-not-ignored files from git, else a walk of the project. Marked folders outside the collection root are ignored.
  * @param {Collection} c The collection.
@@ -138,15 +149,15 @@ function listFiles(c) {
   if (c.folders) {
     return c.folders.flatMap((f) => {
       const dir = path.resolve(c.root, f);
-      const rel = path.relative(c.root, dir);
-      return rel.startsWith('..') || path.isAbsolute(rel) ? [] : walk(dir);
+      return inside(c.root, dir) ? walk(dir) : [];
     }).slice(0, MAX_FILES);
   }
   return (gitFiles(c.root) ?? walk(c.root)).slice(0, MAX_FILES);
 }
 
 /**
- * Asks git for the documentation files under a folder, which honors `.gitignore`. Starts a `git` process.
+ * Asks git for the documentation files under a folder and in its submodules, which honors `.gitignore`. Starts a
+ * `git` process for the folder and one per submodule.
  * @param {string} root The folder.
  * @returns {string[]|null} Absolute paths, or `null` when git lists none, the folder is not in a git repository or git is missing.
  */
@@ -155,6 +166,11 @@ function gitFiles(root) {
     const out = execFileSync('git', ['ls-files', '-co', '--exclude-standard', '-z', '--', ...EXTENSIONS.map(e => `*${e}`)],
       { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 10000, maxBuffer: 64 << 20 });
     const files = out.split('\0').filter(Boolean).map(f => path.join(root, f));
+    // `--recurse-submodules` cannot list untracked files, so each submodule is asked on its own.
+    for (const [, sub] of readText(path.join(root, '.gitmodules')).matchAll(/^\s*path\s*=\s*(.+?)\s*$/gm)) {
+      const dir = path.resolve(root, sub);
+      if (inside(root, dir) && pathKey(dir) !== pathKey(root)) files.push(...gitFiles(dir) ?? []);
+    }
     // None can mean the folder is ignored by an enclosing repository (a plugin cache inside ~/.claude): walk it.
     return files.length ? files : null;
   } catch {
