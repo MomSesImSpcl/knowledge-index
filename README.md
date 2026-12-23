@@ -19,7 +19,7 @@ The agent still uses grep and Read for exact strings, every occurrence or readin
 | Markdown | `.md`, `.mdx`, `.markdown` | A `#` heading and its text |
 | reStructuredText | `.rst` | A title with an underline, or an overline and underline, and its text |
 | AsciiDoc | `.adoc` | A `==` (or `##`) title and its text; titles inside delimited blocks are text |
-| HTML | `.html`, `.htm` | An `h1` to `h6` heading and its text, tags removed; scripts, styles, the head and `nav` menus are dropped |
+| HTML | `.html`, `.htm` | An `h1` to `h6` heading and its text, tags removed, code indentation kept, a table row on one line with ` \| ` between the cells; scripts, styles, the head and `nav` menus are dropped |
 | Plain text | `.txt` | The whole file |
 | PDF | `.pdf` | One page of the text layer, titled by the outline (bookmark) entry it falls under; results point at `path page n`, for the Read tool's `pages` option |
 

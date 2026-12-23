@@ -25,6 +25,12 @@ const HTML_HEADING = /<h([1-6])\b([^>]*)>([\s\S]*?)<\/h\1\s*>/gi;
 /** HTML tags that end a line of text. */
 const HTML_BLOCK = /<\/?(?:address|article|aside|blockquote|br|caption|dd|div|dl|dt|figcaption|figure|footer|h[1-6]|header|hr|li|main|ol|p|pre|section|table|td|th|tr|ul)\b[^>]*>/gi;
 
+/** Preformatted HTML text, mostly code. */
+const HTML_PRE = /<pre\b[^>]*>([\s\S]*?)<\/pre\s*>/i;
+
+/** An HTML table row without a table inside a cell. */
+const HTML_ROW = /<tr\b[^>]*>((?:(?!<\/?(?:tr|table)\b)[\s\S])*)<\/tr\s*>/gi;
+
 /** An HTML link target. */
 const HTML_HREF = /\shref\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
 
@@ -137,14 +143,24 @@ function decodeEntities(text) {
 }
 
 /**
- * Turns HTML into readable text: block tags end lines, other tags go, references are decoded, spaces collapse and
- * blank lines go.
+ * Turns HTML into readable text: `pre` text keeps its spaces and lines, a table row becomes one line with ` | `
+ * between the cells, block tags end lines, other tags go, references are decoded, other spaces collapse and blank
+ * lines go.
  * @param {string} html The HTML.
- * @returns {string} The text, trimmed.
+ * @returns {string} The text, without blank lines around it.
  */
 function htmlText(html) {
-  return decodeEntities(html.replace(HTML_BLOCK, '\n').replace(/<[^>]*>/g, ''))
-    .split('\n').map(l => l.replace(/[ \t\r\f\v\u00a0]+/g, ' ').trim()).filter(Boolean).join('\n');
+  // The capture group puts the text of each `pre` at the odd places.
+  return html.split(HTML_PRE).map((part, i) => {
+    if (i % 2) {
+      return decodeEntities(part.replace(/<br\b[^>]*>/gi, '\n').replace(/<[^>]*>/g, ''))
+        .replace(/\u00a0/g, ' ').replace(/[ \t\r]+$/gm, '').replace(/^\n+|\n+$/g, '');
+    }
+    const rows = part.replace(HTML_ROW, (_, cells) => `\n${cells.split(/<t[dh]\b[^>]*>/i).slice(1)
+      .map(cell => cell.replace(HTML_BLOCK, ' ').replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim()).join(' | ')}\n`);
+    return decodeEntities(rows.replace(HTML_BLOCK, '\n').replace(/<[^>]*>/g, ''))
+      .split('\n').map(l => l.replace(/[ \t\r\f\v\u00a0]+/g, ' ').trim()).filter(Boolean).join('\n');
+  }).filter(Boolean).join('\n');
 }
 
 /**
