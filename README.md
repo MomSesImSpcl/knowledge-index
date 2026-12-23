@@ -27,10 +27,13 @@ The agent still uses grep and Read for exact strings, every occurrence or readin
 | Scope | What | How it is found |
 | --- | --- | --- |
 | `project` | Every documentation file ([Formats](#formats)) of the current project: files git tracks or would track (`.gitignore` honored), else a walk that skips hidden folders and build output | `CLAUDE_PROJECT_DIR`, else the working folder |
+| `packages` | Every documentation file of the project's installed Unity packages, in the installed version. Installing, updating or removing a package shows in the next search | `Library/PackageCache/<package>/Documentation~` of the project; a git worktree without a `Library/PackageCache` uses its main checkout's |
 | `user` | Folders listed in `~/.claude/knowledge-index.json` | Marker file in the Claude Code configuration folder (`CLAUDE_CONFIG_DIR`, else `~/.claude`) |
 | plugin name | Folders listed in the plugin's `knowledge-index.json` | Every Claude Code plugin installed for this project or the user, unless disabled in settings |
 
 A project can also ship a `knowledge-index.json` to limit its own scope to some folders.
+
+Every scope is part of every search unless the agent asks for one. Package docs rank a little lower than the rest (score times 0.75), so they do not bury the project's own docs.
 
 ### The marker file
 
@@ -159,6 +162,7 @@ Replace `code-intel` with `knowledge-index` in `extraKnownMarketplaces` and in e
 - HTML: menus that are not in a `nav` element are indexed with every page. Only common named entities (`&amp;`, `&nbsp;` and the like) and numeric ones are decoded.
 - Links in reStructuredText and AsciiDoc are not followed for "See also".
 - A `.txt` file is one section: a long one comes back as a title with its line range.
+- Unity packages: found only when the project folder is the Unity project's root, not a folder above it. Packages referenced by a path outside the project (`file:`) are not searched. In a git worktree the versions are those the main checkout has installed.
 - At most 5000 files per scope.
 - Tokens are estimated as characters divided by 4.
 

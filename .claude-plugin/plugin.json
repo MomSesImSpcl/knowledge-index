@@ -1,7 +1,7 @@
 {
   "name": "knowledge-index",
-  "version": "0.2.0",
-  "description": "Searches docs and knowledge (Markdown, reStructuredText, AsciiDoc, HTML, text, PDF) by section (the project, plus folders that installed plugins or the user mark) and returns token-budgeted answers.",
+  "version": "0.3.0",
+  "description": "Searches docs and knowledge (Markdown, reStructuredText, AsciiDoc, HTML, text, PDF) by section (the project, its installed Unity packages, plus folders that installed plugins or the user mark) and returns token-budgeted answers.",
   "author": { "name": "MomSesImSpcl" },
   "license": "MIT",
   "mcpServers": {

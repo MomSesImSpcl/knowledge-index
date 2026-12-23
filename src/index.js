@@ -25,6 +25,12 @@ const CHARS_PER_TOKEN = 4;
 /** Matches scoring below this share of the best score are dropped as noise. */
 const MIN_RELATIVE = 0.3;
 
+/**
+ * Score factor of package docs, so a passing match in thousands of their sections does not outrank the project's or a
+ * plugin's own docs. Measured on 60 queries: 1 lost 10 first places of own docs, 0.65 lost 4 of package docs.
+ */
+const PACKAGE_WEIGHT = 0.75;
+
 /** The most matches listed by title after the full sections. */
 const MAX_TITLES = 10;
 
@@ -33,7 +39,7 @@ const MAX_SEE_ALSO = 8;
 
 /**
  * @typedef {object} Collection
- * @property {string} name `project`, `user` or a plugin name.
+ * @property {string} name `project`, `packages`, `user` or a plugin name.
  * @property {string} root The folder its paths are relative to.
  * @property {string[]|null} folders The marked folders, or `null` for every documentation file of the project.
  */
@@ -60,14 +66,13 @@ function readJson(file) {
 }
 
 /**
- * Compares two paths after resolving them, ignoring case on Windows.
- * @param {string} a The first path.
- * @param {string} b The second path.
- * @returns {boolean} True if both name the same folder or file, false otherwise.
+ * Resolves a path so that paths of the same folder or file compare equal, ignoring case on Windows.
+ * @param {string} p The path.
+ * @returns {string} The key to compare or look up by; not for display.
  */
-function samePath(a, b) {
-  const norm = (p) => path.resolve(p).replace(/[\\/]+$/, '');
-  return process.platform === 'win32' ? norm(a).toLowerCase() === norm(b).toLowerCase() : norm(a) === norm(b);
+function pathKey(p) {
+  const full = path.resolve(p).replace(/[\\/]+$/, '');
+  return process.platform === 'win32' ? full.toLowerCase() : full;
 }
 
 /**
@@ -97,7 +102,7 @@ function installedPlugins(projectDir, cfg) {
   const result = [];
   for (const [key, entries] of Object.entries(installed)) {
     if (enabled[key] === false || !Array.isArray(entries)) continue;
-    const entry = entries.find(e => e.scope !== 'user' && e.projectPath && samePath(e.projectPath, projectDir)) ??
+    const entry = entries.find(e => e.scope !== 'user' && e.projectPath && pathKey(e.projectPath) === pathKey(projectDir)) ??
       entries.find(e => e.scope === 'user');
     if (entry?.installPath) result.push([key.split('@')[0], entry.installPath]);
   }
@@ -105,15 +110,33 @@ function installedPlugins(projectDir, cfg) {
 }
 
 /**
- * The collections to search for a project: the project itself, the configuration folder if it has a marker, and
- * every applicable plugin with a marker. A folder already in the list is not added twice.
+ * Finds the folder Unity installs a project's packages into. A git worktree that the Unity Editor never opened has
+ * none, so it gets the one of its main checkout, whose path git writes to the worktree's `.git` file.
+ * @param {string} projectDir The project folder.
+ * @returns {string} The `Library/PackageCache` folder; it may not exist.
+ */
+function packageCache(projectDir) {
+  const own = path.join(projectDir, 'Library', 'PackageCache');
+  if (fs.existsSync(own)) return own;
+  let link = '';
+  try { link = fs.readFileSync(path.join(projectDir, '.git'), 'utf8'); } catch { /* No repository, or a main checkout, where .git is a folder. */ }
+  const main = link.match(/^gitdir: (.+)[\\/]\.git[\\/]worktrees[\\/]/)?.[1];
+  return main ? path.resolve(projectDir, main, 'Library', 'PackageCache') : own;
+}
+
+/**
+ * The collections to search for a project: the project itself, the offline docs of its installed Unity packages, the
+ * configuration folder if it has a marker, and every applicable plugin with a marker. A folder already in the list is
+ * not added twice.
  * @param {string} projectDir The project folder.
  * @returns {Collection[]} The collections, project first.
  */
 function collections(projectDir) {
   const out = [];
-  const add = (name, root, folders) => { if (!out.some(c => samePath(c.root, root))) out.push({ name, root, folders }); };
+  const add = (name, root, folders) => { if (!out.some(c => pathKey(c.root) === pathKey(root))) out.push({ name, root, folders }); };
   add('project', projectDir, markerFolders(projectDir));
+  const cache = packageCache(projectDir);
+  try { add('packages', cache, fs.readdirSync(cache).map(p => `${p}/Documentation~`)); } catch { /* Not a Unity project. */ }
   const cfg = configDir();
   const userFolders = markerFolders(cfg);
   if (userFolders) add('user', cfg, userFolders);
@@ -198,6 +221,8 @@ class KnowledgeIndex {
     this.files = new Map();
     /** @type {Entry[]} Every indexed section. */
     this.entries = [];
+    /** @type {Map<string, Entry[]>} The sections of each file by {@link pathKey}, to resolve links. */
+    this.byFile = new Map();
     /** @type {Collection[]} The collections of the last refresh. */
     this.collections = [];
     /** @type {Bm25|null} The ranking over {@link KnowledgeIndex#entries}. */
@@ -234,7 +259,8 @@ class KnowledgeIndex {
         let f = this.files.get(file);
         if (!f || f.mtimeMs !== st.mtimeMs || f.size !== st.size) {
           changed = true;
-          try { f = { mtimeMs: st.mtimeMs, size: st.size, sections: await parseFile(file, fs.readFileSync(file)) }; } catch { continue; }
+          // Reading asynchronously lets the server answer `initialize` while a first load of many files runs.
+          try { f = { mtimeMs: st.mtimeMs, size: st.size, sections: await parseFile(file, await fs.promises.readFile(file)) }; } catch { continue; }
         }
         fresh.set(file, f);
         owner.set(file, c);
@@ -244,8 +270,9 @@ class KnowledgeIndex {
     this.files = fresh;
     this.collections = cols;
     if (!changed) return;
-    this.entries = [];
-    for (const [file, f] of fresh) for (const s of f.sections) this.entries.push({ ...s, file, collection: owner.get(file) });
+    this.byFile = new Map();
+    for (const [file, f] of fresh) this.byFile.set(pathKey(file), f.sections.map(s => ({ ...s, file, collection: owner.get(file) })));
+    this.entries = [...this.byFile.values()].flat();
     // Headings count twice and the file path once, so a heading match outranks a passing mention in a body.
     this.bm25 = new Bm25(this.entries.map((e) => {
       const trail = e.trail.join(' ');
@@ -258,7 +285,7 @@ class KnowledgeIndex {
    * rest by title and line range, then sections the returned ones link to. A section never gets cut.
    * @param {string} query What to look up, in the words the docs would use.
    * @param {object} [options] Search options.
-   * @param {string} [options.scope] Only this collection: `project`, `user` or a plugin name.
+   * @param {string} [options.scope] Only this collection: `project`, `packages`, `user` or a plugin name.
    * @param {number} [options.maxTokens] The approximate answer size in tokens; default {@link DEFAULT_TOKENS}.
    * @param {'sections'|'titles'} [options.detail] `titles` lists matches without their text.
    * @returns {Promise<string>} The answer text, or a message saying nothing matched.
@@ -273,7 +300,8 @@ class KnowledgeIndex {
       const e = this.entries[i];
       if (scope && e.collection.name !== scope) continue;
       const body = `${e.trail.join(' ')}\n${e.text}`;
-      ranked.push({ e, i, score: score * (1 + 0.5 * ids.filter(id => body.includes(id)).length) });
+      const weight = e.collection.name === 'packages' ? PACKAGE_WEIGHT : 1;
+      ranked.push({ e, i, score: score * weight * (1 + 0.5 * ids.filter(id => body.includes(id)).length) });
     }
     ranked.sort((a, b) => b.score - a.score || a.i - b.i);
     if (!ranked.length) {
@@ -318,7 +346,7 @@ class KnowledgeIndex {
         if (out.length >= MAX_SEE_ALSO) return out;
         const [file, anchor] = target.split('#');
         const abs = file ? path.resolve(path.dirname(e.file), decodeURI(file)) : e.file;
-        const sections = this.entries.filter(x => samePath(x.file, abs));
+        const sections = this.byFile.get(pathKey(abs)) ?? [];
         const hit = (anchor && sections.find(x => x.slug === anchor.toLowerCase())) || sections[0];
         if (hit && !shown.has(hit)) { shown.add(hit); out.push(hit); }
       }
@@ -336,12 +364,13 @@ class KnowledgeIndex {
   }
 
   /**
-   * Where a section is, ready for the Read tool: project files relative to the project, others absolute.
+   * Where a section is, ready for the Read tool: files in the project folder relative to it, others absolute.
    * @param {Entry} e The section.
    * @returns {string} `path:line-endLine`, or `path page n` for a PDF page, with forward slashes.
    */
   where(e) {
-    const file = (e.collection.name === 'project' ? path.relative(this.projectDir, e.file) : e.file).replace(/\\/g, '/');
+    const rel = path.relative(this.projectDir, e.file);
+    const file = (rel.startsWith('..') || path.isAbsolute(rel) ? e.file : rel).replace(/\\/g, '/');
     return e.unit === 'page' ? `${file} page ${e.line}` : `${file}:${e.line}-${e.endLine}`;
   }
 }

@@ -218,6 +218,50 @@ test('index refreshes changed files between queries', async () => {
   assert.match(await index.search('fresh'), /fresh content/);
 });
 
+test('docs of installed Unity packages are searched without setup and follow installs, updates and removals', async () => {
+  const pkg = 'Library/PackageCache/com.acme.zebra';
+  const project = tree({
+    [`${pkg}@1a/Documentation~/index.md`]: '# Zebra package\nStripe settings.\n',
+    'Library/PackageCache/com.acme.nodocs/README.md': '# Stripe readme\n',
+  });
+  process.env.CLAUDE_CONFIG_DIR = tree({});
+  const index = new KnowledgeIndex(project);
+  const stripes = () => index.search('stripe settings', { scope: 'packages' });
+  const out = await stripes();
+  assert.ok(out.startsWith(`## Zebra package\n${pkg}@1a/Documentation~/index.md:1-2\nStripe settings.`), out);
+  assert.doesNotMatch(out, /readme/);
+  fs.renameSync(path.join(project, `${pkg}@1a`), path.join(project, `${pkg}@2b`));
+  assert.match(await stripes(), /zebra@2b/);
+  fs.rmSync(path.join(project, `${pkg}@2b`), { recursive: true });
+  assert.match(await stripes(), /^No match/);
+});
+
+test('a git worktree gets the package docs of its main checkout, as absolute paths', async () => {
+  const main = tree({ 'Library/PackageCache/com.acme.zebra@1a/Documentation~/index.md': '# Zebra package\nStripe settings.\n' });
+  const worktree = tree({ '.git': `gitdir: ${main}/.git/worktrees/w\n`, 'a.md': '# Own\ntext\n' });
+  process.env.CLAUDE_CONFIG_DIR = tree({});
+  const file = path.join(main, 'Library/PackageCache/com.acme.zebra@1a/Documentation~/index.md').replace(/\\/g, '/');
+  assert.ok((await new KnowledgeIndex(worktree).search('stripe')).startsWith(`## Zebra package\n${file}:1-2\n`));
+});
+
+test('a project section ranks before a slightly better match in package docs', async () => {
+  const project = tree({
+    'z.md': '# Zebra\nStripe settings of this project here.\n',
+    'Library/PackageCache/z/Documentation~/z.md': '# Zebra\nStripe settings.\n',
+  });
+  process.env.CLAUDE_CONFIG_DIR = tree({});
+  assert.match(await new KnowledgeIndex(project).search('stripe settings'), /^## Zebra\nz\.md[^]*## Zebra\nLibrary\//);
+});
+
+test('a first load leaves the event loop free to answer the client', async () => {
+  process.env.CLAUDE_CONFIG_DIR = tree({});
+  const index = new KnowledgeIndex(tree({ 'a.md': '# A\na\n', 'b.md': '# B\nb\n' }));
+  let answered = false;
+  setImmediate(() => { answered = true; });
+  await index.refresh();
+  assert.ok(answered);
+});
+
 test('MCP server lists the tool and answers a call', () => {
   const project = tree({ 'a.md': '# Guide\nHow to bake zebra bread.\n' });
   const lines = [
