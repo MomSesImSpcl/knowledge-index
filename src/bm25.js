@@ -31,58 +31,43 @@ function tokenize(text) {
   return out;
 }
 
-/** In-memory BM25 index over a fixed list of documents, each given as its text. */
+/** BM25 ranking over packed parts, as if their records were one list. */
 class Bm25 {
   /**
-   * Builds the posting lists.
-   * @param {string[]} docs The document texts; they are not kept.
+   * Takes over the parts; reads nothing yet.
+   * @param {import('./store').Part[]} parts The parts.
    */
-  constructor(docs) {
-    /** @type {number} The number of documents. */
-    this.size = docs.length;
-    /** @type {Float64Array} The token count of each document. */
-    this.lengths = new Float64Array(docs.length);
-    /** @type {Map<string, number[]>} Token to a flat list of document index and term frequency pairs. */
-    this.postings = new Map();
-    const counts = new Map();
-    let total = 0;
-    docs.forEach((text, i) => {
-      const tokens = tokenize(text);
-      counts.clear();
-      for (const t of tokens) counts.set(t, (counts.get(t) ?? 0) + 1);
-      for (const [t, tf] of counts) {
-        let list = this.postings.get(t);
-        if (!list) this.postings.set(t, (list = []));
-        list.push(i, tf);
-      }
-      this.lengths[i] = tokens.length;
-      total += tokens.length;
-    });
-    /** @type {number} The average document length in tokens. */
-    this.avgLength = total / Math.max(1, docs.length) || 1;
+  constructor(parts) {
+    /** @type {import('./store').Part[]} The parts. */
+    this.parts = parts;
+    /** @type {number} The number of records. */
+    this.size = parts.reduce((n, p) => n + p.size, 0);
+    /** @type {number} The average record length in tokens. */
+    this.avgLength = parts.reduce((n, p) => n + p.total, 0) / Math.max(1, this.size) || 1;
   }
 
   /**
-   * Scores every document that shares at least one token with the query.
+   * Scores every record that shares at least one token with the query.
    * @param {string[]} queryTokens The query, as {@link tokenize} returns it; duplicates count once.
-   * @returns {Map<number, number>} Document index to score; documents without a shared token are absent.
+   * @returns {Array<{part: number, i: number, score: number}>} The records by part and index, in that order.
    */
   scores(queryTokens) {
-    const result = new Map();
-    for (const t of new Set(queryTokens)) {
-      const list = this.postings.get(t);
-      if (!list) continue;
-      const idf = this.idf(t);
-      for (let j = 0; j < list.length; j += 2) {
-        const doc = list[j];
-        result.set(doc, (result.get(doc) ?? 0) + idf * this.saturation(list[j + 1], this.lengths[doc]));
-      }
-    }
-    return result;
+    const tokens = [...new Set(queryTokens)];
+    const idfs = tokens.map(t => this.idf(t));
+    return this.parts.flatMap((p, part) => {
+      const sums = new Map();
+      tokens.forEach((t, n) => {
+        const list = p.postings(t);
+        for (let j = 0; j < list.length; j += 2) {
+          sums.set(list[j], (sums.get(list[j]) ?? 0) + idfs[n] * this.saturation(list[j + 1], p.lengths[list[j]]));
+        }
+      });
+      return [...sums].sort((a, b) => a[0] - b[0]).map(([i, score]) => ({ part, i, score }));
+    });
   }
 
   /**
-   * Scores a text that is not in the index as if it were, so it can be ranked among the indexed documents.
+   * Scores a text that is not in the index as if it were, so it can be ranked among the indexed records.
    * @param {string[]} queryTokens The query, as {@link tokenize} returns it; duplicates count once.
    * @param {string} text The text.
    * @returns {number} The score; 0 without a shared token.
@@ -100,14 +85,14 @@ class Bm25 {
    * @returns {number} The inverse document frequency.
    */
   idf(token) {
-    const df = (this.postings.get(token)?.length ?? 0) / 2;
+    const df = this.parts.reduce((n, p) => n + (p.words.get(token)?.[1] ?? 0), 0) / 2;
     return Math.log(1 + (this.size - df + 0.5) / (df + 0.5));
   }
 
   /**
-   * How much a token's repeats in one document count, normalized by the document's length.
+   * How much a token's repeats in one record count, normalized by the record's length.
    * @param {number} tf The number of times the token occurs.
-   * @param {number} length The document's token count.
+   * @param {number} length The record's token count.
    * @returns {number} The factor for the token's {@link Bm25#idf}; 0 when it does not occur.
    */
   saturation(tf, length) {

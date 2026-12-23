@@ -58,7 +58,7 @@ function serve() {
   const handle = (msg) => {
     switch (msg.method) {
       case 'initialize':
-        return { protocolVersion: msg.params?.protocolVersion ?? '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'knowledge-index', version: '0.3.0' }, instructions: INSTRUCTIONS };
+        return { protocolVersion: msg.params?.protocolVersion ?? '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'knowledge-index', version: '0.4.0' }, instructions: INSTRUCTIONS };
       case 'ping':
         return {};
       case 'tools/list':

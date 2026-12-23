@@ -6,6 +6,7 @@ const path = require('path');
 const { execFileSync } = require('child_process');
 const { Bm25, tokenize } = require('./bm25');
 const { EXTENSIONS, parseFile } = require('./formats');
+const { memoryPart, pack, savedPart } = require('./store');
 const { UnityPages, packageCache, readJson, readText, unityDocs } = require('./unity');
 
 /** The marker file a folder ships to have its knowledge indexed: `{ "folders": ["knowledge"] }`. */
@@ -14,8 +15,17 @@ const MARKER = 'knowledge-index.json';
 /** Folders never walked when a project is not a git repository: build output, caches, dependencies. */
 const SKIP_DIRS = new Set(['node_modules', 'Library', 'Temp', 'obj', 'bin', 'Logs', 'UserSettings', 'dist', 'build']);
 
-/** The most files indexed per collection, so a huge tree cannot stall the server. */
-const MAX_FILES = 5000;
+/**
+ * The most characters of text kept in memory, so an agent opened in a huge folder cannot fill the machine's memory.
+ * Docs saved on disk (packages, installed plugins, Unity's) do not count.
+ */
+const MAX_TEXT = 100e6;
+
+/** The most folder entries looked at in a project that is not a git repository. */
+const MAX_ENTRIES = 200000;
+
+/** The best matches read from the index, to rank by identifiers and show. shortcut: raise it if budgets above 20000 tokens come. */
+const MAX_READ = 200;
 
 /** The token budget of an answer when the caller gives none. */
 const DEFAULT_TOKENS = 1500;
@@ -44,10 +54,18 @@ const MAX_SEE_ALSO = 8;
  * @property {string} name `project`, `packages`, `unity`, `user` or a plugin name.
  * @property {string} root The folder its paths are relative to.
  * @property {string[]|null} folders The marked folders, or `null` for every documentation file of the project.
+ * @property {string[][]} [units] For docs that only change with their version: the folders to save as one index each.
  */
 
 /**
  * @typedef {import('./markdown').Section & { file: string, collection: Collection }} Entry
+ */
+
+/**
+ * @typedef {object} Unit
+ * @property {import('./store').Part} part The packed sections, each with its file relative to the collection root.
+ * @property {Collection} collection The collection they belong to.
+ * @property {Map<string, [number, number]>} files The first section and the section count of each file by {@link pathKey}.
  */
 
 /**
@@ -111,10 +129,13 @@ function installedPlugins(projectDir, cfg) {
  */
 function collections(projectDir) {
   const out = [];
-  const add = (name, root, folders) => { if (!out.some(c => pathKey(c.root) === pathKey(root))) out.push({ name, root, folders }); };
+  const add = (name, root, folders, units) => { if (!out.some(c => pathKey(c.root) === pathKey(root))) out.push({ name, root, folders, units }); };
   add('project', projectDir, markerFolders(projectDir));
   const cache = packageCache(projectDir);
-  if (cache) add('packages', cache, fs.readdirSync(cache).map(p => `${p}/Documentation~`));
+  if (cache) {
+    const folders = fs.readdirSync(cache).map(p => `${p}/Documentation~`);
+    add('packages', cache, folders, folders.map(f => [f]));
+  }
   const unity = unityDocs(projectDir)?.dir;
   // No folders to index: its pages are too many, so a search reads the few it needs.
   if (unity) add('unity', unity, []);
@@ -123,7 +144,8 @@ function collections(projectDir) {
   if (userFolders) add('user', cfg, userFolders);
   for (const [name, root] of installedPlugins(projectDir, cfg)) {
     const folders = markerFolders(root);
-    if (folders) add(name, root, folders);
+    // An update installs into a new folder. A plugin outside the cache is somebody's working copy, so it stays checked.
+    if (folders) add(name, root, folders, inside(path.join(cfg, 'plugins', 'cache'), root) ? [folders] : undefined);
   }
   return out;
 }
@@ -142,17 +164,18 @@ function inside(root, p) {
 /**
  * Lists a collection's documentation files ({@link EXTENSIONS}): the marked folders, else the project's tracked and
  * untracked-but-not-ignored files from git, else a walk of the project. Marked folders outside the collection root are ignored.
- * @param {Collection} c The collection.
- * @returns {string[]} Absolute file paths, at most {@link MAX_FILES}.
+ * @param {{root: string, folders: string[]|null}} c The collection, or some of its folders.
+ * @param {string[]} [skipped] Receives the folder a walk of the project stopped at, see {@link MAX_ENTRIES}.
+ * @returns {string[]} Absolute file paths, each once.
  */
-function listFiles(c) {
+function listFiles(c, skipped = []) {
   if (c.folders) {
-    return c.folders.flatMap((f) => {
+    return [...new Set(c.folders.flatMap((f) => {
       const dir = path.resolve(c.root, f);
       return inside(c.root, dir) ? walk(dir) : [];
-    }).slice(0, MAX_FILES);
+    }))];
   }
-  return (gitFiles(c.root) ?? walk(c.root)).slice(0, MAX_FILES);
+  return gitFiles(c.root) ?? walk(c.root, [], { left: MAX_ENTRIES, skipped });
 }
 
 /**
@@ -182,16 +205,17 @@ function gitFiles(root) {
  * Walks a folder for documentation files, skipping hidden entries and {@link SKIP_DIRS}.
  * @param {string} dir The folder.
  * @param {string[]} [out] The list to append to.
- * @returns {string[]} Absolute file paths; stops growing past {@link MAX_FILES}.
+ * @param {{left: number, skipped: string[]}} [limit] How many more entries to look at, and where to put the first folder left out.
+ * @returns {string[]} Absolute file paths.
  */
-function walk(dir, out = []) {
+function walk(dir, out = [], limit = { left: Infinity, skipped: [] }) {
   let items;
   try { items = fs.readdirSync(dir, { withFileTypes: true }); } catch { return out; }
   for (const item of items) {
-    if (out.length >= MAX_FILES) break;
+    if (limit.left-- <= 0) { if (!limit.skipped.length) limit.skipped.push(dir); break; }
     if (item.name.startsWith('.')) continue;
     const full = path.join(dir, item.name);
-    if (item.isDirectory()) { if (!SKIP_DIRS.has(item.name)) walk(full, out); } else if (EXTENSIONS.includes(path.extname(item.name).toLowerCase())) out.push(full);
+    if (item.isDirectory()) { if (!SKIP_DIRS.has(item.name)) walk(full, out, limit); } else if (EXTENSIONS.includes(path.extname(item.name).toLowerCase())) out.push(full);
   }
   return out;
 }
@@ -208,12 +232,60 @@ function identifiers(query) {
 /**
  * The text a section is ranked by. Headings count twice and the file path once, so a heading match outranks a passing
  * mention in a body.
- * @param {Entry} e The section.
+ * @param {import('./markdown').Section & { file: string }} s The section, with its file relative to the collection root.
  * @returns {string} The text.
  */
-function searchText(e) {
-  const trail = e.trail.join(' ');
-  return `${trail} ${trail} ${path.relative(e.collection.root, e.file).replace(/\.[^.\\/]+$/, '')} ${e.text}`;
+function searchText(s) {
+  const trail = s.trail.join(' ');
+  return `${trail} ${trail} ${s.file.replace(/\.[^.\\/]+$/, '')} ${s.text}`;
+}
+
+/**
+ * Packs the sections of some files of a collection.
+ * @param {string} root The collection root.
+ * @param {Array<{file: string, sections: import('./markdown').Section[]}>} parsed The files with absolute paths.
+ * @returns {Buffer} The bytes for a {@link Unit}'s part.
+ */
+function packSections(root, parsed) {
+  let first = 0;
+  const files = [];
+  const records = parsed.flatMap(({ file, sections }) => {
+    const rel = path.relative(root, file);
+    files.push([rel, first, sections.length]);
+    first += sections.length;
+    return sections.map(s => ({ ...s, file: rel }));
+  });
+  return pack(records, searchText, files);
+}
+
+/**
+ * Makes packed sections searchable as part of a collection.
+ * @param {import('./store').Part} part What {@link packSections} packed.
+ * @param {Collection} collection The collection.
+ * @returns {Unit} The unit.
+ */
+function unitOf(part, collection) {
+  return { part, collection, files: new Map(part.extra.map(([rel, first, count]) => [pathKey(path.join(collection.root, rel)), [first, count]])) };
+}
+
+/**
+ * Opens the saved index of docs that only change with their version, or makes it. Checks the size and time of every
+ * file, so docs changed by hand are packed again by the next session.
+ * @param {Collection} c The collection.
+ * @param {string[]} folders The folders to index, relative to the collection root.
+ * @returns {Promise<Unit>} The unit.
+ */
+async function openUnit(c, folders) {
+  const files = listFiles({ root: c.root, folders });
+  // No absolute path in the key: projects with the same package version share its index.
+  const key = files.map((f) => { const st = fs.statSync(f, { throwIfNoEntry: false }); return [path.relative(c.root, f), st?.size, st?.mtimeMs]; });
+  return unitOf(await savedPart(JSON.stringify(key), async () => {
+    const parsed = [];
+    for (const file of files) {
+      try { parsed.push({ file, sections: await parseFile(file, await fs.promises.readFile(file)) }); } catch { /* Not readable: left out. */ }
+    }
+    return packSections(c.root, parsed);
+  }), c);
 }
 
 /**
@@ -230,21 +302,26 @@ class KnowledgeIndex {
   /**
    * Creates an empty index; files are read on the first {@link KnowledgeIndex#search}.
    * @param {string} projectDir The project folder.
+   * @param {number} [maxText] The most characters of text kept in memory.
    */
-  constructor(projectDir) {
+  constructor(projectDir, maxText = MAX_TEXT) {
     /** @type {string} The project folder. */
     this.projectDir = projectDir;
-    /** @type {Map<string, {mtimeMs: number, size: number, sections: import('./markdown').Section[]}>} Parsed files. */
+    /** @type {number} The most characters of text kept in memory. */
+    this.maxText = maxText;
+    /** @type {Map<string, {mtimeMs: number, size: number, sections: import('./markdown').Section[]}>} Parsed files that are checked before every search. */
     this.files = new Map();
-    /** @type {Entry[]} Every indexed section. */
-    this.entries = [];
-    /** @type {Map<string, Entry[]>} The sections of each file by {@link pathKey}, to resolve links. */
-    this.byFile = new Map();
+    /** @type {Map<string, Unit>} The units of versioned docs by collection root, folders and folder times. */
+    this.versioned = new Map();
+    /** @type {Unit[]} Every unit, in the order of the collections. */
+    this.units = [];
     /** @type {Collection[]} The collections of the last refresh. */
     this.collections = [];
-    /** @type {Bm25|null} The ranking over {@link KnowledgeIndex#entries}. */
+    /** @type {string|null} The first file or folder left out because the project is too large. */
+    this.skipped = null;
+    /** @type {Bm25|null} The ranking over {@link KnowledgeIndex#units}. */
     this.bm25 = null;
-    /** @type {UnityPages|null} Unity's own docs, loaded by the first search that includes them. */
+    /** @type {{dir: string, pages: Promise<UnityPages>}|null} Unity's own docs, opened by the first search that includes them. */
     this.unity = null;
     /** @type {boolean} Whether an answer already said that Unity's own docs are not installed. */
     this.noted = false;
@@ -253,8 +330,8 @@ class KnowledgeIndex {
   }
 
   /**
-   * Re-lists every collection and re-parses files whose size or modification time changed; rebuilds the ranking only
-   * when something changed. Waits for a refresh already running. Reads files and may start a `git` process.
+   * Brings the index up to date: checks the size and time of every project file and which package and plugin versions
+   * are installed. Waits for a refresh already running. Reads files and may start `git` processes.
    * @returns {Promise<void>} Settles when the index is current.
    */
   refresh() {
@@ -271,10 +348,23 @@ class KnowledgeIndex {
     const cols = collections(this.projectDir);
     let changed = !this.bm25 || JSON.stringify(cols) !== JSON.stringify(this.collections);
     const fresh = new Map();
-    const owner = new Map();
+    const versioned = new Map();
+    const parsed = new Map(cols.filter(c => !c.units).map(c => [c, []]));
+    const skipped = [];
+    let left = this.maxText;
     for (const c of cols) {
-      for (const file of listFiles(c)) {
+      for (const folders of c.units ?? []) {
+        const times = folders.map(f => fs.statSync(path.join(c.root, f), { throwIfNoEntry: false })?.mtimeMs);
+        if (times.every(t => t === undefined)) continue;
+        const key = JSON.stringify([c.root, folders, times]);
+        let unit = this.versioned.get(key);
+        if (!unit) { changed = true; unit = await openUnit(c, folders); }
+        versioned.set(key, { ...unit, collection: c });
+      }
+      if (c.units) continue;
+      for (const file of listFiles(c, skipped)) {
         if (fresh.has(file)) continue;
+        if (left <= 0) { skipped.unshift(file); break; }
         let st;
         try { st = fs.statSync(file); } catch { continue; }
         let f = this.files.get(file);
@@ -283,18 +373,22 @@ class KnowledgeIndex {
           // Reading asynchronously lets the server answer `initialize` while a first load of many files runs.
           try { f = { mtimeMs: st.mtimeMs, size: st.size, sections: await parseFile(file, await fs.promises.readFile(file)) }; } catch { continue; }
         }
+        for (const s of f.sections) left -= s.text.length;
         fresh.set(file, f);
-        owner.set(file, c);
+        parsed.get(c).push({ file, sections: f.sections });
       }
     }
-    if (fresh.size !== this.files.size) changed = true;
+    if (fresh.size !== this.files.size || versioned.size !== this.versioned.size) changed = true;
+    const gone = [...this.versioned].filter(([key]) => !versioned.has(key));
     this.files = fresh;
+    this.versioned = versioned;
     this.collections = cols;
+    this.skipped = skipped[0] ?? null;
     if (!changed) return;
-    this.byFile = new Map();
-    for (const [file, f] of fresh) this.byFile.set(pathKey(file), f.sections.map(s => ({ ...s, file, collection: owner.get(file) })));
-    this.entries = [...this.byFile.values()].flat();
-    this.bm25 = new Bm25(this.entries.map(searchText));
+    this.units = cols.flatMap(c => c.units ? [...versioned.values()].filter(u => u.collection === c) :
+      [unitOf(memoryPart(packSections(c.root, parsed.get(c))), c)]);
+    this.bm25 = new Bm25(this.units.map(u => u.part));
+    for (const [, unit] of gone) unit.part.close();
   }
 
   /**
@@ -310,35 +404,38 @@ class KnowledgeIndex {
   async search(query, { scope, maxTokens = DEFAULT_TOKENS, detail = 'sections' } = {}) {
     await this.refresh();
     const names = this.collections.map(c => c.name);
-    const note = this.missingDocsNote();
+    const note = this.skippedNote() + this.missingDocsNote();
     if (scope && !names.includes(scope)) return `Unknown scope "${scope}". Scopes: ${names.join(', ')}.${note}`;
+    const unity = !scope || scope === 'unity' ? this.collections.find(c => c.name === 'unity') : undefined;
+    if (unity && this.unity?.dir !== unity.root) this.unity = { dir: unity.root, pages: UnityPages.open(unity.root) };
+    const pages = unity && await this.unity.pages;
+    // No waiting from here on: a refresh for another search may replace the units and close their files.
+    const { bm25, units } = this;
     const ids = identifiers(query);
     const tokens = tokenize(query);
     const named = words(query);
     const unseen = new Set(ids);
     const ranked = [];
+    const weight = c => WEIGHTS[c.name] ?? 1;
     const rank = (e, i, score) => {
-      if (scope && e.collection.name !== scope) return;
       const body = `${e.trail.join(' ')}\n${e.text}`;
       const found = ids.filter(id => body.includes(id));
       for (const id of found) unseen.delete(id);
       // The page of an API the query names is no passing match. A query of little more than the name wants that page first.
       const first = e.exact === true && named.length <= 2 && e.trail.length === 1;
-      ranked.push({ e, i, first, score: score * (e.exact ? 1 : WEIGHTS[e.collection.name] ?? 1) * (1 + 0.5 * found.length) });
+      ranked.push({ e, i, first, score: score * (e.exact ? 1 : weight(e.collection)) * (1 + 0.5 * found.length) });
     };
-    for (const [i, score] of this.bm25.scores(tokens)) rank(this.entries[i], i, score);
-    const unity = this.collections.find(c => c.name === 'unity');
-    if (unity && (!scope || scope === 'unity')) {
-      if (this.unity?.dir !== unity.root) this.unity = new UnityPages(unity.root);
-      for (const s of this.unity.sections(tokens, named)) {
-        const e = { ...s, collection: unity };
-        rank(e, this.entries.length, this.bm25.scoreText(tokens, searchText(e)));
-      }
+    bm25.scores(tokens).map((h, order) => ({ ...h, order, collection: units[h.part].collection }))
+      .filter(h => !scope || h.collection.name === scope)
+      .sort((a, b) => b.score * weight(b.collection) - a.score * weight(a.collection) || a.order - b.order)
+      .slice(0, MAX_READ).forEach(h => rank(this.entry(units[h.part], h.i), h.order, h.score));
+    for (const s of pages?.sections(tokens, named) ?? []) {
+      rank({ ...s, collection: unity }, bm25.size, bm25.scoreText(tokens, searchText({ ...s, file: path.relative(unity.root, s.file) })));
     }
     const best = ranked.reduce((max, h) => Math.max(max, h.score), 0);
     ranked.sort((a, b) => b.first - a.first || b.score - a.score || a.i - b.i);
     if (!ranked.length) {
-      return `No match for "${query}" in ${this.entries.length} sections of ${this.files.size} files (scopes: ${names.join(', ')}). ` +
+      return `No match for "${query}" in ${bm25.size} sections of ${units.reduce((n, u) => n + u.files.size, 0)} files (scopes: ${names.join(', ')}). ` +
         `Try other words, or grep for an exact string.${note}`;
     }
     const hits = ranked.filter(h => h.first || h.score >= best * MIN_RELATIVE);
@@ -357,7 +454,7 @@ class KnowledgeIndex {
         titles.push(`- ${this.heading(e)}: ${this.where(e)} (~${size} tokens)`);
       }
     }
-    const shown = new Set(hits.map(h => h.e));
+    const shown = new Set(hits.map(h => this.where(h.e)));
     const seeAlso = this.linked(fullEntries, shown)
       .map(e => `- ${this.heading(e)}: ${this.where(e)}`);
     const parts = [...full];
@@ -368,6 +465,26 @@ class KnowledgeIndex {
     if (titles.length) parts.push(`${full.length ? 'More matches' : 'Matches'} (read the lines if needed):\n${titles.join('\n')}`);
     if (seeAlso.length) parts.push(`See also (linked from the sections above):\n${seeAlso.join('\n')}`);
     return parts.join('\n') + note;
+  }
+
+  /**
+   * Reads one section.
+   * @param {Unit} unit The unit that has it.
+   * @param {number} i Its index there.
+   * @returns {Entry} The section.
+   */
+  entry(unit, i) {
+    const s = unit.part.record(i);
+    return { ...s, file: path.join(unit.collection.root, s.file), collection: unit.collection };
+  }
+
+  /**
+   * Says that some docs were left out because the project is too large.
+   * @returns {string} The line to end an answer with, or nothing.
+   */
+  skippedNote() {
+    return this.skipped ? `\nNote: this folder is too large to search completely; ${this.skipped.replace(/\\/g, '/')} and what follows were left out. ` +
+      `List the folders to search in ${MARKER} in the project folder, like {"folders": ["docs"]}.` : '';
   }
 
   /**
@@ -387,7 +504,7 @@ class KnowledgeIndex {
   /**
    * Resolves the links of some sections to indexed sections not shown yet.
    * @param {Entry[]} from The sections whose links to follow.
-   * @param {Set<Entry>} shown Sections already in the answer; also receives the linked ones.
+   * @param {Set<string>} shown {@link KnowledgeIndex#where} of the sections already in the answer; also receives the linked ones.
    * @returns {Entry[]} The linked sections, at most {@link MAX_SEE_ALSO}.
    */
   linked(from, shown) {
@@ -397,9 +514,12 @@ class KnowledgeIndex {
         if (out.length >= MAX_SEE_ALSO) return out;
         const [file, anchor] = target.split('#');
         const abs = file ? path.resolve(path.dirname(e.file), decodeURI(file)) : e.file;
-        const sections = this.byFile.get(pathKey(abs)) ?? [];
+        const unit = this.units.find(u => u.files.has(pathKey(abs)));
+        if (!unit) continue;
+        const [first, count] = unit.files.get(pathKey(abs));
+        const sections = Array.from({ length: count }, (_, i) => this.entry(unit, first + i));
         const hit = (anchor && sections.find(x => x.slug === anchor.toLowerCase())) || sections[0];
-        if (hit && !shown.has(hit)) { shown.add(hit); out.push(hit); }
+        if (hit && !shown.has(this.where(hit))) { shown.add(this.where(hit)); out.push(hit); }
       }
     }
     return out;

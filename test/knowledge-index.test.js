@@ -9,7 +9,10 @@ const { parseSections } = require('../src/markdown');
 const { parseRst, parseAsciidoc, parseHtml, parseText } = require('../src/formats');
 const { parsePdf } = require('../src/pdf');
 const { KnowledgeIndex, collections, listFiles } = require('../src/index');
+const { cacheDir } = require('../src/store');
 const { unityDocs } = require('../src/unity');
+
+process.env.XDG_CACHE_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'ki-cache-'));
 
 /**
  * Writes files under a new temporary folder.
@@ -282,6 +285,80 @@ test('docs of installed Unity packages are searched without setup and follow ins
   assert.match(await stripes(), /zebra@2b/);
   fs.rmSync(path.join(project, `${pkg}@2b`), { recursive: true });
   assert.match(await stripes(), /^No match/);
+});
+
+/**
+ * A project with one Unity package whose docs link to each other.
+ * @param {string} name A word that is only in these docs, so no other test shares their saved index.
+ * @returns {{project: string, doc: string}} The project folder and the main doc of the package.
+ */
+function packageProject(name) {
+  const docs = 'Library/PackageCache/com.acme.pkg@1a/Documentation~';
+  const project = tree({ 'own.md': '# Own\nnothing\n', [`${docs}/a.md`]: `# ${name}\nUse ${name}, see [more](b.md#more).\n`, [`${docs}/b.md`]: '# B\nb\n## More\nmore\n' });
+  process.env.CLAUDE_CONFIG_DIR = tree({});
+  return { project, doc: path.join(project, docs, 'a.md') };
+}
+
+/**
+ * Lists the saved index files.
+ * @returns {string[]} Their absolute paths.
+ */
+function savedFiles() {
+  return fs.readdirSync(cacheDir()).map(f => path.join(cacheDir(), f));
+}
+
+test('package docs are saved once, reused by the next session and packed again when they changed or the file is damaged', async () => {
+  const { project, doc } = packageProject('quagga');
+  const before = fs.existsSync(cacheDir()) ? savedFiles() : [];
+  const session = async () => {
+    const index = new KnowledgeIndex(project);
+    const out = await index.search('quagga');
+    // Windows does not replace a file that is open.
+    for (const unit of index.units) unit.part.close();
+    return out;
+  };
+  // Two sessions at once save the same file.
+  const [first, second] = await Promise.all([session(), session()]);
+  assert.match(first, /^## quagga\n[^]*Use quagga[^]*See also[^]*B > More: .*b\.md:3-4/);
+  assert.strictEqual(second, first);
+  const [file, ...more] = savedFiles().filter(f => !before.includes(f));
+  assert.deepStrictEqual([path.extname(file), more], ['.idx', []]);
+  const bytes = fs.readFileSync(file);
+  for (const damaged of [bytes.subarray(0, bytes.length - 5), Buffer.from('junk'), Buffer.alloc(0)]) {
+    fs.writeFileSync(file, damaged);
+    assert.strictEqual(await session(), first);
+    assert.ok(fs.readFileSync(file).equals(bytes));
+  }
+  fs.writeFileSync(doc, '# quagga\nEdited by hand.\n');
+  assert.match(await session(), /Edited by hand/);
+});
+
+test('saved files nobody opened for long are deleted, and docs are searched without a usable cache folder', async () => {
+  fs.mkdirSync(cacheDir(), { recursive: true });
+  const [old, recent, foreign] = ['old.idx', 'recent.idx', 'old.txt'].map(f => path.join(cacheDir(), f));
+  for (const f of [old, recent, foreign]) fs.writeFileSync(f, '');
+  for (const f of [old, foreign]) fs.utimesSync(f, new Date(0), new Date(0));
+  assert.match(await new KnowledgeIndex(packageProject('okapi').project).search('okapi'), /^## okapi/);
+  assert.deepStrictEqual([old, recent, foreign].map(f => fs.existsSync(f)), [false, true, true]);
+  const cache = process.env.XDG_CACHE_HOME;
+  process.env.XDG_CACHE_HOME = path.join(tree({ file: '' }), 'file');
+  try {
+    assert.match(await new KnowledgeIndex(packageProject('bongo').project).search('bongo'), /^## bongo/);
+  } finally {
+    process.env.XDG_CACHE_HOME = cache;
+  }
+});
+
+test('a project too large for memory is searched in part, and every answer says so', async () => {
+  const project = tree({ 'a.md': '# A\nzebra one\n', 'b.md': '# B\nzebra two\n', 'c.md': '# C\nzebra three\n' });
+  process.env.CLAUDE_CONFIG_DIR = tree({});
+  const index = new KnowledgeIndex(project, 10);
+  for (let i = 0; i < 2; i++) {
+    const out = await index.search('zebra');
+    assert.match(out, /zebra two[^]*\nNote: this folder is too large to search completely; .*c\.md and what follows were left out\./);
+    assert.doesNotMatch(out, /zebra three/);
+  }
+  assert.doesNotMatch(await new KnowledgeIndex(project).search('zebra'), /too large/);
 });
 
 test('a git worktree gets the package docs of its main checkout, as absolute paths', async () => {

@@ -8,7 +8,7 @@ An MCP server for coding agents (Claude Code, Codex) that searches documentation
 - **Section results:** every heading starts a section ([Formats](#formats) says what a section is in each format). The best matches come back whole, with `path:line-endLine`. Matches past the budget come back as titles with line ranges, and sections the results link to come back as "See also" titles. A section is never cut in half.
 - **Ranking:** BM25 over headings, file path and text. Headings count double, and identifiers such as `NativeArray` or `Loop.ExpectVectorized` get a boost when they match exactly. A query that is just the name of a Unity API, such as `Mesh` or `NativeArray<T>`, returns that API's page first. If no result contains an identifier, the answer says so, because the API may not exist in the installed versions.
 - **Unity projects:** the offline docs of the project's Unity version and of its installed packages are part of every search, in the versions the project uses ([Unity docs](#unity-docs)).
-- **No setup, no models:** plain Node.js 18 or newer, no `npm install`, no build step. Files are read at startup and re-read when they change. PDF text comes from Mozilla's PDF.js, vendored in [vendor/unpdf](vendor/unpdf/README.md) and loaded only when a project has PDFs.
+- **No setup, no models:** plain Node.js 18 or newer, no `npm install`, no build step. Project docs are read at startup and re-read when they change; package and plugin docs are read once per version ([Saved indexes](#saved-indexes)). PDF text comes from Mozilla's PDF.js, vendored in [vendor/unpdf](vendor/unpdf/README.md) and loaded only when a project has PDFs.
 
 The agent still uses grep and Read for exact strings, every occurrence or reading a file line by line. The tool description tells it which to use when, and that grep cannot read PDFs.
 
@@ -45,7 +45,16 @@ Nothing to set up: a project folder with `Library/PackageCache` or `ProjectSetti
 - **Manual and Scripting Reference:** the optional documentation module of the Editor. The tool looks for it in the Editor that last opened the project (`Library/EditorInstance.json`), the Editor the generated `.csproj` files point to, then the Unity Hub's install folders. It uses only docs of the project's own version, such as 6000.0 for 6000.0.23f1, never those of another one.
 - **Not installed?** The first answer of a session says so. In the Unity Hub: Installs > Manage > Manage modules > Documentation. Or unpack `https://cloudmedia-docs.unity3d.com/docscloudstorage/en/<version>/UnityDocumentation.zip` (up to 600 MB, `<version>` like `6000.0`) into the Editor's `Editor/Data` folder, on macOS into the folder that holds `Unity.app`. The tool never downloads anything.
 - **Ranking:** package docs score times 0.75 and Unity's own docs times 0.55, so they do not bury the project's docs.
-- **Cost:** the module has about 55,000 pages. The first search loads the page index Unity ships with it (1 to 2 seconds, up to 450 MB of memory for some seconds, about 30 MB after that); a query then reads the 10 best pages.
+- **Cost:** the module has about 55,000 pages. The first search that needs them ranks the page index Unity ships with it and saves the result ([Saved indexes](#saved-indexes)); that takes 1 to 3 seconds, once per Editor version. A query then reads the 10 best pages.
+
+### Saved indexes
+
+Docs that only change with their version are indexed once and saved in `~/.cache/knowledge-index` (`$XDG_CACHE_HOME/knowledge-index` if that is set): Unity packages, plugins in Claude Code's plugin cache and Unity's page list. All sessions and projects share these files. A search reads the few pieces it needs from them, so the docs do not fill the memory, and there is no limit on their number.
+
+- **Updates:** a new package or plugin version gets a new file. Docs changed by hand inside a package or an installed plugin are picked up by the next session.
+- **Cleanup:** a file no session opened for 30 days is deleted. Deleting the folder is safe at any time while no session runs; the next one makes it again.
+- **Not saved:** the project's own docs, the `user` folders and plugins installed from elsewhere. They stay in memory and are checked for changes before every search.
+- **Very large projects:** above 100 million characters of docs, or 200,000 folder entries without git, the rest is left out and every answer names the first path that was. List the folders to search in a [marker file](#the-marker-file) then.
 
 ### The marker file
 
@@ -175,7 +184,7 @@ Replace `code-intel` with `knowledge-index` in `extraKnownMarketplaces` and in e
 - Links in reStructuredText and AsciiDoc are not followed for "See also".
 - A `.txt` file is one section: a long one comes back as a title with its line range.
 - Unity docs are found only when the project folder is the root of the Unity project, not a folder above it. Packages referenced by a path outside the project (`file:`) are not searched. Manual pages are found by their title and text, Scripting Reference pages by their title and summary. Finding the docs was checked on Windows; the macOS and Linux folders follow Unity's module lists.
-- At most 5000 files per scope.
+- A search checks every project doc for changes, which takes about 0.1 ms per file on Windows. Tens of thousands of project docs make each search take seconds.
 - Tokens are estimated as characters divided by 4.
 
 ## Develop
