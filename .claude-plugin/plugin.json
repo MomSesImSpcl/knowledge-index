@@ -1,6 +1,6 @@
 {
   "name": "knowledge-index",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Searches docs and knowledge (Markdown, reStructuredText, AsciiDoc, HTML, text, PDF) by section (the project, the offline docs of its Unity version and packages, plus folders that installed plugins or the user mark) and returns token-budgeted answers.",
   "author": { "name": "MomSesImSpcl" },
   "license": "MIT",

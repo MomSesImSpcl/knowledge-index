@@ -6,6 +6,7 @@ const os = require('os');
 const path = require('path');
 const { Bm25 } = require('./bm25');
 const { parseHtml } = require('./formats');
+const { pack, savedPart } = require('./store');
 
 /**
  * Where the docs are below an Editor's install folder: Windows and Linux, macOS, and Linux when the zip is unpacked to
@@ -18,6 +19,12 @@ const PAGE_CHROME = /^[\s\S]*?(?=<h1\b)|<div class="scrollToFeedback">[\s\S]*?(?
 
 /** Headings inside the entry of one API member. They do not start sections: a declaration or parameter list says little alone. */
 const MEMBER_HEADING = /<h[23]>(Declaration|Parameters|Returns|Description)<\/h[23]>/g;
+
+/** The two halves of the docs, each a folder with its own search index. */
+const DOC_PARTS = ['Manual', 'ScriptReference'];
+
+/** The search index Unity ships in each of {@link DOC_PARTS}. */
+const PAGE_LIST = 'docdata/index.json';
 
 /** The most docs pages read per query. */
 const MAX_PAGES = 10;
@@ -127,35 +134,62 @@ function unityDocs(projectDir) {
   return { version };
 }
 
-/** The pages of one installed copy of Unity's docs, ranked with the search index Unity ships next to them. */
+/**
+ * Packs the page list of one installed copy of Unity's docs, ranked by the titles and summaries in the search index
+ * Unity ships with them. Takes over a second and blocks.
+ * @param {string} dir The docs folder of {@link unityDocs}.
+ * @returns {Buffer} The page files relative to the docs folder, with the Scripting Reference pages by {@link apiName}.
+ */
+function packPages(dir) {
+  const files = [];
+  const texts = [];
+  // With and without namespace.
+  const names = new Map();
+  for (const part of DOC_PARTS) {
+    // `pages` lists [page name, title]; `info` lists [passage, page number], many per Manual page.
+    const { pages = [], info = [] } = readJson(path.join(dir, part, PAGE_LIST)) ?? {};
+    const first = texts.length;
+    for (const [name, title] of pages) {
+      if (part === 'ScriptReference') {
+        for (const key of [apiName(title), apiName(name)]) names.set(key, (names.get(key) ?? new Set()).add(files.length));
+      }
+      files.push(`${part}/${name}.html`);
+      texts.push(`${title} ${title} ${title}`);
+    }
+    for (const [text, page] of info) if (page < pages.length) texts[first + page] += ` ${text}`;
+  }
+  return pack(files, (_, i) => texts[i], [...names].map(([name, pages]) => [name, ...pages]));
+}
+
+/** The pages of one installed copy of Unity's docs. */
 class UnityPages {
   /**
-   * Reads and ranks all pages by title and summary. Takes over a second and blocks: create it on the first search only.
+   * Opens the page list, packed by the first session that needs it.
    * @param {string} dir The docs folder of {@link unityDocs}.
+   * @returns {Promise<UnityPages>} The pages.
    */
-  constructor(dir) {
+  static async open(dir) {
+    const stamps = DOC_PARTS.map((part) => {
+      try { const st = fs.statSync(path.join(dir, part, PAGE_LIST)); return [st.size, st.mtimeMs]; } catch { return null; }
+    });
+    return new UnityPages(dir, await savedPart(JSON.stringify([dir, stamps]), () => packPages(dir)));
+  }
+
+  /**
+   * Takes over a packed page list.
+   * @param {string} dir The docs folder.
+   * @param {import('./store').Part} part What {@link packPages} packed.
+   */
+  constructor(dir, part) {
     /** @type {string} The docs folder. */
     this.dir = dir;
-    /** @type {string[]} Page files relative to the docs folder. */
-    this.files = [];
-    /** @type {Map<string, Set<number>>} Scripting Reference pages by {@link apiName}, with and without namespace. */
-    this.names = new Map();
-    const texts = [];
-    for (const part of ['Manual', 'ScriptReference']) {
-      // `pages` lists [page name, title]; `info` lists [passage, page number], many per Manual page.
-      const { pages = [], info = [] } = readJson(path.join(dir, part, 'docdata', 'index.json')) ?? {};
-      const first = texts.length;
-      for (const [name, title] of pages) {
-        if (part === 'ScriptReference') {
-          for (const key of [apiName(title), apiName(name)]) this.names.set(key, (this.names.get(key) ?? new Set()).add(this.files.length));
-        }
-        this.files.push(`${part}/${name}.html`);
-        texts.push(`${title} ${title} ${title}`);
-      }
-      for (const [text, page] of info) if (page < pages.length) texts[first + page] += ` ${text}`;
-    }
-    /** @type {Bm25} The ranking over {@link UnityPages#files}. */
-    this.bm25 = new Bm25(texts);
+    /** @type {import('./store').Part} The page files. */
+    this.part = part;
+    /** @type {Map<string, number[]>} Scripting Reference pages by {@link apiName}. */
+    this.names = new Map(part.extra.map(([name, ...pages]) => [name, pages]));
+    part.extra = null;
+    /** @type {Bm25} The ranking over the pages. */
+    this.bm25 = new Bm25([part]);
   }
 
   /**
@@ -168,9 +202,9 @@ class UnityPages {
   sections(queryTokens, words = []) {
     // The ranking alone misses type pages: `Mesh` has hundreds of member pages that repeat the word.
     const named = new Set(words.flatMap(w => [...this.names.get(w) ?? []]).slice(0, MAX_PAGES));
-    const best = [...this.bm25.scores(queryTokens)].sort((a, b) => b[1] - a[1]).slice(0, MAX_PAGES).map(([i]) => i);
+    const best = [...this.bm25.scores(queryTokens)].sort((a, b) => b.score - a.score).slice(0, MAX_PAGES).map(h => h.i);
     return [...new Set([...named, ...best])].slice(0, MAX_PAGES).flatMap((i) => {
-      const file = path.join(this.dir, this.files[i]);
+      const file = path.join(this.dir, this.part.record(i));
       // Cut parts become spaces, so line numbers still match the file.
       const html = readText(file).replace(PAGE_CHROME, m => m.replace(/[^\n]/g, ' ')).replace(MEMBER_HEADING, '<p>$1</p>');
       return parseHtml(html).map(s => ({ ...s, file, exact: named.has(i) }));
