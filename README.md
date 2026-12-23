@@ -27,7 +27,7 @@ The agent still uses grep and Read for exact strings, every occurrence or readin
 
 | Scope | What | How it is found |
 | --- | --- | --- |
-| `project` | Every documentation file ([Formats](#formats)) of the current project: files git tracks or would track (`.gitignore` honored), else a walk that skips hidden folders and build output | `CLAUDE_PROJECT_DIR`, else the working folder |
+| `project` | Every documentation file ([Formats](#formats)) of the current project: files git tracks or would track (`.gitignore` honored), its submodules included, else a walk that skips hidden folders and build output | `CLAUDE_PROJECT_DIR`, else the working folder |
 | `packages` | Unity projects: every documentation file of the installed packages | `Library/PackageCache/<package>/Documentation~` ([Unity docs](#unity-docs)) |
 | `unity` | Unity projects: the Manual and Scripting Reference of the project's Unity version | The Editor's offline documentation module ([Unity docs](#unity-docs)) |
 | `user` | Folders listed in `~/.claude/knowledge-index.json` | Marker file in the Claude Code configuration folder (`CLAUDE_CONFIG_DIR`, else `~/.claude`) |
