@@ -1,11 +1,12 @@
-// Finds the documentation files to search (the project, the user's marked folders, installed plugins' marked folders),
-// keeps their sections indexed between queries and assembles token-budgeted answers.
+// Finds the documentation files to search (the project, its Unity packages and Unity's own docs, the user's marked
+// folders, installed plugins' marked folders), keeps their sections indexed between queries and assembles token-budgeted answers.
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
 const { Bm25, tokenize } = require('./bm25');
 const { EXTENSIONS, parseFile } = require('./formats');
+const { UnityPages, packageCache, readJson, unityDocs } = require('./unity');
 
 /** The marker file a folder ships to have its knowledge indexed: `{ "folders": ["knowledge"] }`. */
 const MARKER = 'knowledge-index.json';
@@ -26,10 +27,11 @@ const CHARS_PER_TOKEN = 4;
 const MIN_RELATIVE = 0.3;
 
 /**
- * Score factor of package docs, so a passing match in thousands of their sections does not outrank the project's or a
- * plugin's own docs. Measured on 60 queries: 1 lost 10 first places of own docs, 0.65 lost 4 of package docs.
+ * Score factors of Unity's docs, so a passing match in thousands of their pages does not outrank the project's or a
+ * plugin's own docs; other collections count in full. On 34 queries about own docs, Unity's docs took the first place
+ * 22 times at full weight and 3 times with these; lower ones cost queries about packages and Unity their first places.
  */
-const PACKAGE_WEIGHT = 0.75;
+const WEIGHTS = { packages: 0.75, unity: 0.55 };
 
 /** The most matches listed by title after the full sections. */
 const MAX_TITLES = 10;
@@ -39,7 +41,7 @@ const MAX_SEE_ALSO = 8;
 
 /**
  * @typedef {object} Collection
- * @property {string} name `project`, `packages`, `user` or a plugin name.
+ * @property {string} name `project`, `packages`, `unity`, `user` or a plugin name.
  * @property {string} root The folder its paths are relative to.
  * @property {string[]|null} folders The marked folders, or `null` for every documentation file of the project.
  */
@@ -54,15 +56,6 @@ const MAX_SEE_ALSO = 8;
  */
 function configDir() {
   return process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
-}
-
-/**
- * Reads a JSON file.
- * @param {string} file The file path.
- * @returns {any} The parsed value, or `null` when the file is missing or malformed.
- */
-function readJson(file) {
-  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
 }
 
 /**
@@ -110,24 +103,9 @@ function installedPlugins(projectDir, cfg) {
 }
 
 /**
- * Finds the folder Unity installs a project's packages into. A git worktree that the Unity Editor never opened has
- * none, so it gets the one of its main checkout, whose path git writes to the worktree's `.git` file.
- * @param {string} projectDir The project folder.
- * @returns {string} The `Library/PackageCache` folder; it may not exist.
- */
-function packageCache(projectDir) {
-  const own = path.join(projectDir, 'Library', 'PackageCache');
-  if (fs.existsSync(own)) return own;
-  let link = '';
-  try { link = fs.readFileSync(path.join(projectDir, '.git'), 'utf8'); } catch { /* No repository, or a main checkout, where .git is a folder. */ }
-  const main = link.match(/^gitdir: (.+)[\\/]\.git[\\/]worktrees[\\/]/)?.[1];
-  return main ? path.resolve(projectDir, main, 'Library', 'PackageCache') : own;
-}
-
-/**
- * The collections to search for a project: the project itself, the offline docs of its installed Unity packages, the
- * configuration folder if it has a marker, and every applicable plugin with a marker. A folder already in the list is
- * not added twice.
+ * The collections to search for a project: the project itself, the offline docs of its installed Unity packages and
+ * of its Unity version, the configuration folder if it has a marker, and every applicable plugin with a marker. A
+ * folder already in the list is not added twice.
  * @param {string} projectDir The project folder.
  * @returns {Collection[]} The collections, project first.
  */
@@ -136,7 +114,10 @@ function collections(projectDir) {
   const add = (name, root, folders) => { if (!out.some(c => pathKey(c.root) === pathKey(root))) out.push({ name, root, folders }); };
   add('project', projectDir, markerFolders(projectDir));
   const cache = packageCache(projectDir);
-  try { add('packages', cache, fs.readdirSync(cache).map(p => `${p}/Documentation~`)); } catch { /* Not a Unity project. */ }
+  if (cache) add('packages', cache, fs.readdirSync(cache).map(p => `${p}/Documentation~`));
+  const unity = unityDocs(projectDir)?.dir;
+  // No folders to index: its pages are too many, so a search reads the few it needs.
+  if (unity) add('unity', unity, []);
   const cfg = configDir();
   const userFolders = markerFolders(cfg);
   if (userFolders) add('user', cfg, userFolders);
@@ -208,6 +189,17 @@ function identifiers(query) {
   return (query.match(/[A-Za-z_][\w.]*/g) ?? []).filter(w => w.length >= 3 && /[a-z][A-Z]|[\w][._][\w]/.test(w));
 }
 
+/**
+ * The text a section is ranked by. Headings count twice and the file path once, so a heading match outranks a passing
+ * mention in a body.
+ * @param {Entry} e The section.
+ * @returns {string} The text.
+ */
+function searchText(e) {
+  const trail = e.trail.join(' ');
+  return `${trail} ${trail} ${path.relative(e.collection.root, e.file).replace(/\.[^.\\/]+$/, '')} ${e.text}`;
+}
+
 /** Searchable documentation of one project, refreshed from disk before every query. */
 class KnowledgeIndex {
   /**
@@ -227,6 +219,10 @@ class KnowledgeIndex {
     this.collections = [];
     /** @type {Bm25|null} The ranking over {@link KnowledgeIndex#entries}. */
     this.bm25 = null;
+    /** @type {UnityPages|null} Unity's own docs, loaded by the first search that includes them. */
+    this.unity = null;
+    /** @type {boolean} Whether an answer already said that Unity's own docs are not installed. */
+    this.noted = false;
     /** @type {Promise<void>} The last queued refresh; refreshes run one at a time. */
     this.queue = Promise.resolve();
   }
@@ -273,11 +269,7 @@ class KnowledgeIndex {
     this.byFile = new Map();
     for (const [file, f] of fresh) this.byFile.set(pathKey(file), f.sections.map(s => ({ ...s, file, collection: owner.get(file) })));
     this.entries = [...this.byFile.values()].flat();
-    // Headings count twice and the file path once, so a heading match outranks a passing mention in a body.
-    this.bm25 = new Bm25(this.entries.map((e) => {
-      const trail = e.trail.join(' ');
-      return tokenize(`${trail} ${trail} ${path.relative(e.collection.root, e.file).replace(/\.[^.\\/]+$/, '')} ${e.text}`);
-    }));
+    this.bm25 = new Bm25(this.entries.map(searchText));
   }
 
   /**
@@ -285,7 +277,7 @@ class KnowledgeIndex {
    * rest by title and line range, then sections the returned ones link to. A section never gets cut.
    * @param {string} query What to look up, in the words the docs would use.
    * @param {object} [options] Search options.
-   * @param {string} [options.scope] Only this collection: `project`, `packages`, `user` or a plugin name.
+   * @param {string} [options.scope] Only this collection: `project`, `packages`, `unity`, `user` or a plugin name.
    * @param {number} [options.maxTokens] The approximate answer size in tokens; default {@link DEFAULT_TOKENS}.
    * @param {'sections'|'titles'} [options.detail] `titles` lists matches without their text.
    * @returns {Promise<string>} The answer text, or a message saying nothing matched.
@@ -293,20 +285,29 @@ class KnowledgeIndex {
   async search(query, { scope, maxTokens = DEFAULT_TOKENS, detail = 'sections' } = {}) {
     await this.refresh();
     const names = this.collections.map(c => c.name);
-    if (scope && !names.includes(scope)) return `Unknown scope "${scope}". Scopes: ${names.join(', ')}.`;
+    const note = this.missingDocsNote();
+    if (scope && !names.includes(scope)) return `Unknown scope "${scope}". Scopes: ${names.join(', ')}.${note}`;
     const ids = identifiers(query);
+    const tokens = tokenize(query);
     const ranked = [];
-    for (const [i, score] of this.bm25.scores(tokenize(query))) {
-      const e = this.entries[i];
-      if (scope && e.collection.name !== scope) continue;
+    const rank = (e, i, score) => {
+      if (scope && e.collection.name !== scope) return;
       const body = `${e.trail.join(' ')}\n${e.text}`;
-      const weight = e.collection.name === 'packages' ? PACKAGE_WEIGHT : 1;
-      ranked.push({ e, i, score: score * weight * (1 + 0.5 * ids.filter(id => body.includes(id)).length) });
+      ranked.push({ e, i, score: score * (WEIGHTS[e.collection.name] ?? 1) * (1 + 0.5 * ids.filter(id => body.includes(id)).length) });
+    };
+    for (const [i, score] of this.bm25.scores(tokens)) rank(this.entries[i], i, score);
+    const unity = this.collections.find(c => c.name === 'unity');
+    if (unity && (!scope || scope === 'unity')) {
+      if (this.unity?.dir !== unity.root) this.unity = new UnityPages(unity.root);
+      for (const s of this.unity.sections(tokens)) {
+        const e = { ...s, collection: unity };
+        rank(e, this.entries.length, this.bm25.scoreText(tokens, searchText(e)));
+      }
     }
     ranked.sort((a, b) => b.score - a.score || a.i - b.i);
     if (!ranked.length) {
       return `No match for "${query}" in ${this.entries.length} sections of ${this.files.size} files (scopes: ${names.join(', ')}). ` +
-        'Try other words, or grep for an exact string.';
+        `Try other words, or grep for an exact string.${note}`;
     }
     const hits = ranked.filter(h => h.score >= ranked[0].score * MIN_RELATIVE);
     let budget = Math.max(200, maxTokens) * CHARS_PER_TOKEN;
@@ -330,7 +331,21 @@ class KnowledgeIndex {
     const parts = [...full];
     if (titles.length) parts.push(`${full.length ? 'More matches' : 'Matches'} (read the lines if needed):\n${titles.join('\n')}`);
     if (seeAlso.length) parts.push(`See also (linked from the sections above):\n${seeAlso.join('\n')}`);
-    return parts.join('\n');
+    return parts.join('\n') + note;
+  }
+
+  /**
+   * Says, once per index, how to install Unity's own docs when a Unity project's version has none on this machine.
+   * @returns {string} The line to end an answer with, or nothing.
+   */
+  missingDocsNote() {
+    const unity = this.noted ? null : unityDocs(this.projectDir);
+    if (!unity || unity.dir) return '';
+    this.noted = true;
+    return `\nNote: Unity ${unity.version}'s own docs (Manual, Scripting Reference) are not installed, so they were not searched. ` +
+      'To add them: Unity Hub > Installs > Manage > Manage modules > Documentation, or unpack ' +
+      `https://cloudmedia-docs.unity3d.com/docscloudstorage/en/${unity.version}/UnityDocumentation.zip ` +
+      `into the Editor's ${process.platform === 'darwin' ? 'install' : 'Editor/Data'} folder.`;
   }
 
   /**

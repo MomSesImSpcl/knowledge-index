@@ -7,6 +7,7 @@ An MCP server for coding agents (Claude Code, Codex) that searches documentation
 - **One tool:** `search_knowledge(query, scope?, max_tokens?, detail?)`.
 - **Section results:** every heading starts a section ([Formats](#formats) says what a section is in each format). The best matches come back whole, with `path:line-endLine`. Matches past the budget come back as titles with line ranges, and sections the results link to come back as "See also" titles. A section is never cut in half.
 - **Ranking:** BM25 over headings, file path and text. Headings count double, and identifiers such as `NativeArray` or `Loop.ExpectVectorized` get a boost when they match exactly.
+- **Unity projects:** the offline docs of the project's Unity version and of its installed packages are part of every search, in the versions the project uses ([Unity docs](#unity-docs)).
 - **No setup, no models:** plain Node.js 18 or newer, no `npm install`, no build step. Files are read at startup and re-read when they change. PDF text comes from Mozilla's PDF.js, vendored in [vendor/unpdf](vendor/unpdf/README.md) and loaded only when a project has PDFs.
 
 The agent still uses grep and Read for exact strings, every occurrence or reading a file line by line. The tool description tells it which to use when, and that grep cannot read PDFs.
@@ -27,13 +28,24 @@ The agent still uses grep and Read for exact strings, every occurrence or readin
 | Scope | What | How it is found |
 | --- | --- | --- |
 | `project` | Every documentation file ([Formats](#formats)) of the current project: files git tracks or would track (`.gitignore` honored), else a walk that skips hidden folders and build output | `CLAUDE_PROJECT_DIR`, else the working folder |
-| `packages` | Every documentation file of the project's installed Unity packages, in the installed version. Installing, updating or removing a package shows in the next search | `Library/PackageCache/<package>/Documentation~` of the project; a git worktree without a `Library/PackageCache` uses its main checkout's |
+| `packages` | Unity projects: every documentation file of the installed packages | `Library/PackageCache/<package>/Documentation~` ([Unity docs](#unity-docs)) |
+| `unity` | Unity projects: the Manual and Scripting Reference of the project's Unity version | The Editor's offline documentation module ([Unity docs](#unity-docs)) |
 | `user` | Folders listed in `~/.claude/knowledge-index.json` | Marker file in the Claude Code configuration folder (`CLAUDE_CONFIG_DIR`, else `~/.claude`) |
 | plugin name | Folders listed in the plugin's `knowledge-index.json` | Every Claude Code plugin installed for this project or the user, unless disabled in settings |
 
 A project can also ship a `knowledge-index.json` to limit its own scope to some folders.
 
-Every scope is part of every search unless the agent asks for one. Package docs rank a little lower than the rest (score times 0.75), so they do not bury the project's own docs.
+Every scope is part of every search unless the agent asks for one.
+
+### Unity docs
+
+Nothing to set up: a project folder with `Library/PackageCache` or `ProjectSettings/ProjectVersion.txt` is enough.
+
+- **Packages:** Unity unpacks a package's docs when it installs the package. Installing, updating or removing one shows in the next search. A git worktree that was never opened in Unity uses the packages of its main checkout.
+- **Manual and Scripting Reference:** the optional documentation module of the Editor. The tool looks for it in the Editor that last opened the project (`Library/EditorInstance.json`), the Editor the generated `.csproj` files point to, then the Unity Hub's install folders. It uses only docs of the project's own version, such as 6000.0 for 6000.0.23f1, never those of another one.
+- **Not installed?** The first answer of a session says so. In the Unity Hub: Installs > Manage > Manage modules > Documentation. Or unpack `https://cloudmedia-docs.unity3d.com/docscloudstorage/en/<version>/UnityDocumentation.zip` (up to 600 MB, `<version>` like `6000.0`) into the Editor's `Editor/Data` folder, on macOS into the folder that holds `Unity.app`. The tool never downloads anything.
+- **Ranking:** package docs score times 0.75 and Unity's own docs times 0.55, so they do not bury the project's docs.
+- **Cost:** the module has about 55,000 pages. The first search loads the page index Unity ships with it (1 to 2 seconds, up to 450 MB of memory for some seconds, about 30 MB after that); a query then reads the 10 best pages.
 
 ### The marker file
 
@@ -162,7 +174,7 @@ Replace `code-intel` with `knowledge-index` in `extraKnownMarketplaces` and in e
 - HTML: menus that are not in a `nav` element are indexed with every page. Only common named entities (`&amp;`, `&nbsp;` and the like) and numeric ones are decoded.
 - Links in reStructuredText and AsciiDoc are not followed for "See also".
 - A `.txt` file is one section: a long one comes back as a title with its line range.
-- Unity packages: found only when the project folder is the Unity project's root, not a folder above it. Packages referenced by a path outside the project (`file:`) are not searched. In a git worktree the versions are those the main checkout has installed.
+- Unity docs are found only when the project folder is the root of the Unity project, not a folder above it. Packages referenced by a path outside the project (`file:`) are not searched. Manual pages are found by their title and text, Scripting Reference pages by their title and summary. Finding the docs was checked on Windows; the macOS and Linux folders follow Unity's module lists.
 - At most 5000 files per scope.
 - Tokens are estimated as characters divided by 4.
 

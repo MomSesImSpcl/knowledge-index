@@ -31,11 +31,11 @@ function tokenize(text) {
   return out;
 }
 
-/** In-memory BM25 index over a fixed list of documents, each given as its token list. */
+/** In-memory BM25 index over a fixed list of documents, each given as its text. */
 class Bm25 {
   /**
    * Builds the posting lists.
-   * @param {string[][]} docs One token list per document, as {@link tokenize} returns them.
+   * @param {string[]} docs The document texts; they are not kept.
    */
   constructor(docs) {
     /** @type {number} The number of documents. */
@@ -46,7 +46,8 @@ class Bm25 {
     this.postings = new Map();
     const counts = new Map();
     let total = 0;
-    docs.forEach((tokens, i) => {
+    docs.forEach((text, i) => {
+      const tokens = tokenize(text);
       counts.clear();
       for (const t of tokens) counts.set(t, (counts.get(t) ?? 0) + 1);
       for (const [t, tf] of counts) {
@@ -71,16 +72,46 @@ class Bm25 {
     for (const t of new Set(queryTokens)) {
       const list = this.postings.get(t);
       if (!list) continue;
-      const df = list.length / 2;
-      const idf = Math.log(1 + (this.size - df + 0.5) / (df + 0.5));
+      const idf = this.idf(t);
       for (let j = 0; j < list.length; j += 2) {
         const doc = list[j];
-        const tf = list[j + 1];
-        const s = idf * (tf * (K1 + 1)) / (tf + K1 * (1 - B + B * this.lengths[doc] / this.avgLength));
-        result.set(doc, (result.get(doc) ?? 0) + s);
+        result.set(doc, (result.get(doc) ?? 0) + idf * this.saturation(list[j + 1], this.lengths[doc]));
       }
     }
     return result;
+  }
+
+  /**
+   * Scores a text that is not in the index as if it were, so it can be ranked among the indexed documents.
+   * @param {string[]} queryTokens The query, as {@link tokenize} returns it; duplicates count once.
+   * @param {string} text The text.
+   * @returns {number} The score; 0 without a shared token.
+   */
+  scoreText(queryTokens, text) {
+    const tokens = tokenize(text);
+    let score = 0;
+    for (const t of new Set(queryTokens)) score += this.idf(t) * this.saturation(tokens.filter(x => x === t).length, tokens.length);
+    return score;
+  }
+
+  /**
+   * How much a token tells: rare tokens weigh more.
+   * @param {string} token The token.
+   * @returns {number} The inverse document frequency.
+   */
+  idf(token) {
+    const df = (this.postings.get(token)?.length ?? 0) / 2;
+    return Math.log(1 + (this.size - df + 0.5) / (df + 0.5));
+  }
+
+  /**
+   * How much a token's repeats in one document count, normalized by the document's length.
+   * @param {number} tf The number of times the token occurs.
+   * @param {number} length The document's token count.
+   * @returns {number} The factor for the token's {@link Bm25#idf}; 0 when it does not occur.
+   */
+  saturation(tf, length) {
+    return (tf * (K1 + 1)) / (tf + K1 * (1 - B + B * length / this.avgLength));
   }
 }
 

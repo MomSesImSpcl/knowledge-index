@@ -1,0 +1,163 @@
+// Finds what Unity installs next to a project's own files: the packages with their docs, and the offline docs of the
+// Editor version the project uses (Manual and Scripting Reference, an optional module of about 55,000 HTML pages).
+// Those pages are ranked with the search index Unity ships in them; only the best ones are read and split.
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { Bm25 } = require('./bm25');
+const { parseHtml } = require('./formats');
+
+/**
+ * Where the docs are below an Editor's install folder: Windows and Linux, macOS, and Linux when the zip is unpacked to
+ * the folder the Hub's module list names. Only Windows was checked on a real install.
+ */
+const DOCS_DIRS = ['Editor/Data/Documentation/en', 'Documentation/en', 'Editor/Data/Documentation/Documentation/en'];
+
+/** The parts of a docs page around its content: header and menus, the feedback form, the footer. */
+const PAGE_CHROME = /^[\s\S]*?(?=<h1\b)|<div class="scrollToFeedback">[\s\S]*?(?=<div class="subsection")|<div id="_content">[\s\S]*$/g;
+
+/** Headings inside the entry of one API member. They do not start sections: a declaration or parameter list says little alone. */
+const MEMBER_HEADING = /<h[23]>(Declaration|Parameters|Returns|Description)<\/h[23]>/g;
+
+/** The most docs pages read per query. */
+const MAX_PAGES = 10;
+
+/**
+ * Reads a JSON file.
+ * @param {string} file The file path.
+ * @returns {any} The parsed value, or `null` when the file is missing or malformed.
+ */
+function readJson(file) {
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
+}
+
+/**
+ * Reads a text file that may be missing.
+ * @param {string} file The file path.
+ * @returns {string} The text; empty when the file cannot be read.
+ */
+function readText(file) {
+  try { return fs.readFileSync(file, 'utf8'); } catch { return ''; }
+}
+
+/**
+ * Lists a folder that may be missing.
+ * @param {string} dir The folder.
+ * @returns {string[]} The entry names; empty when the folder cannot be read.
+ */
+function list(dir) {
+  try { return fs.readdirSync(dir); } catch { return []; }
+}
+
+/**
+ * The folders that can hold what Unity generates for a project and git ignores (`Library`, `.csproj` files): the
+ * project, and for a git worktree also its main checkout, because nobody may have opened the worktree in Unity. Git
+ * writes the main checkout's path to the worktree's `.git` file.
+ * @param {string} projectDir The project folder.
+ * @returns {string[]} One or two folders, the project first.
+ */
+function checkouts(projectDir) {
+  const main = readText(path.join(projectDir, '.git')).match(/^gitdir: (.+)[\\/]\.git[\\/]worktrees[\\/]/)?.[1];
+  return main ? [projectDir, path.resolve(projectDir, main)] : [projectDir];
+}
+
+/**
+ * Finds the folder Unity installs a project's packages into.
+ * @param {string} projectDir The project folder.
+ * @returns {string|undefined} The `Library/PackageCache` folder, or `undefined` when there is none.
+ */
+function packageCache(projectDir) {
+  return checkouts(projectDir).map(d => path.join(d, 'Library', 'PackageCache')).find(d => fs.existsSync(d));
+}
+
+/**
+ * Lists the install folders of Editors that may have the docs, most likely first: the Editor that last opened the
+ * project, the one its C# project files reference, then those of the wanted version in the Unity Hub's folders.
+ * @param {string} projectDir The project folder.
+ * @param {string} version The major and minor version, such as `6000.0`.
+ * @returns {Generator<string>} The install folders; some may be gone or of another version.
+ */
+function* editors(projectDir, version) {
+  for (const dir of checkouts(projectDir)) {
+    // `<install>/Editor/Data` on Windows and Linux, `<install>/Unity.app/Contents` on macOS.
+    const contents = readJson(path.join(dir, 'Library', 'EditorInstance.json'))?.app_contents_path;
+    if (typeof contents === 'string') yield path.resolve(contents, '../..');
+    for (const file of list(dir).filter(f => f.endsWith('.csproj'))) {
+      const install = readText(path.join(dir, file)).match(/<HintPath>(.+?)[\\/](?:Editor[\\/]Data|Unity\.app[\\/]Contents)[\\/]/)?.[1];
+      if (install) yield install;
+    }
+  }
+  const home = os.homedir();
+  const [config, installs] = {
+    win32: [path.join(process.env.APPDATA ?? home, 'UnityHub'), path.join(process.env.ProgramFiles ?? 'C:/Program Files', 'Unity/Hub/Editor')],
+    darwin: [path.join(home, 'Library/Application Support/UnityHub'), '/Applications/Unity/Hub/Editor'],
+  }[process.platform] ?? [path.join(home, '.config/UnityHub'), path.join(home, 'Unity/Hub/Editor')];
+  for (const hub of [readJson(path.join(config, 'secondaryInstallPath.json')), installs]) {
+    if (hub) yield* list(hub).filter(v => v.startsWith(`${version}.`)).map(v => path.join(hub, v));
+  }
+}
+
+/**
+ * Finds the offline docs of the Unity version a project uses. The version comes from the docs' own pages, so an
+ * Editor of another minor version, whose docs would look right and be wrong, never counts.
+ * @param {string} projectDir The project folder.
+ * @returns {{version: string, dir?: string}|null} The major and minor version, and the docs folder when they are
+ * installed; `null` when the project is not a Unity project.
+ */
+function unityDocs(projectDir) {
+  const version = readText(path.join(projectDir, 'ProjectSettings', 'ProjectVersion.txt')).match(/^m_EditorVersion: *(\d+\.\d+)\./m)?.[1];
+  if (!version) return null;
+  for (const editor of editors(projectDir, version)) {
+    for (const docs of DOCS_DIRS) {
+      const dir = path.join(editor, docs);
+      // `Version: <b>2022.3</b>`, or `Version: <b>Unity 6.1</b> (6000.1)` since Unity 6.
+      const stated = readText(path.join(dir, 'Manual', 'index.html')).match(/Version: ?<b>([^<]*<\/b>[^<]*)/)?.[1];
+      if (stated?.split(/[^\d.]+/).includes(version)) return { version, dir };
+    }
+  }
+  return { version };
+}
+
+/** The pages of one installed copy of Unity's docs, ranked with the search index Unity ships next to them. */
+class UnityPages {
+  /**
+   * Reads and ranks all pages by title and summary. Takes over a second and blocks: create it on the first search only.
+   * @param {string} dir The docs folder of {@link unityDocs}.
+   */
+  constructor(dir) {
+    /** @type {string} The docs folder. */
+    this.dir = dir;
+    /** @type {string[]} Page files relative to the docs folder. */
+    this.files = [];
+    const texts = [];
+    for (const part of ['Manual', 'ScriptReference']) {
+      // `pages` lists [page name, title]; `info` lists [passage, page number], many per Manual page.
+      const { pages = [], info = [] } = readJson(path.join(dir, part, 'docdata', 'index.json')) ?? {};
+      const first = texts.length;
+      for (const [name, title] of pages) {
+        this.files.push(`${part}/${name}.html`);
+        texts.push(`${title} ${title} ${title}`);
+      }
+      for (const [text, page] of info) if (page < pages.length) texts[first + page] += ` ${text}`;
+    }
+    /** @type {Bm25} The ranking over {@link UnityPages#files}. */
+    this.bm25 = new Bm25(texts);
+  }
+
+  /**
+   * Reads the pages that match a query best and splits them into sections.
+   * @param {string[]} queryTokens The query, as `tokenize` returns it.
+   * @returns {Array<import('./markdown').Section & { file: string }>} The sections with their absolute file paths.
+   */
+  sections(queryTokens) {
+    const best = [...this.bm25.scores(queryTokens)].sort((a, b) => b[1] - a[1]).slice(0, MAX_PAGES);
+    return best.flatMap(([i]) => {
+      const file = path.join(this.dir, this.files[i]);
+      // Cut parts become spaces, so line numbers still match the file.
+      const html = readText(file).replace(PAGE_CHROME, m => m.replace(/[^\n]/g, ' ')).replace(MEMBER_HEADING, '<p>$1</p>');
+      return parseHtml(html).map(s => ({ ...s, file }));
+    });
+  }
+}
+
+module.exports = { UnityPages, packageCache, readJson, unityDocs };

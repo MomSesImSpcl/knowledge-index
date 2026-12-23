@@ -9,14 +9,14 @@ const TOOL = {
   description: 'Answer any question about what the docs say (rules, design, decisions, how-tos) with this tool instead ' +
     'of Grep or Read, even when one keyword looks enough: one call returns the matching doc sections whole, with ' +
     'path:line, where Grep needs a search plus file reads. Searches this project\'s docs (.md, .rst, .adoc, .html, ' +
-    '.txt, and .pdf, which Grep cannot read), the docs of its installed Unity packages, in the installed version, and ' +
-    'the knowledge folders of installed plugins and the user. Use Grep only for an exact string, every occurrence, ' +
-    'or code; Read only to see more of a file it pointed to.',
+    '.txt, and .pdf, which Grep cannot read), the offline docs of its Unity version (Manual, Scripting Reference) and ' +
+    'installed Unity packages, and the knowledge folders of installed plugins and the user. Use Grep only for an ' +
+    'exact string, every occurrence, or code; Read only to see more of a file it pointed to.',
   inputSchema: {
     type: 'object',
     properties: {
       query: { type: 'string', description: 'What to look up, in the words the docs would use; identifiers like NativeArray match exactly.' },
-      scope: { type: 'string', description: 'Only one collection: project, packages, user or a plugin name. Omit for all.' },
+      scope: { type: 'string', description: 'Only one collection: project, packages, unity, user or a plugin name. Omit for all.' },
       max_tokens: { type: 'integer', minimum: 200, maximum: 20000, description: `Answer size budget (default ${DEFAULT_TOKENS}).` },
       detail: { type: 'string', enum: ['sections', 'titles'], description: 'titles: list matches without their text.' },
     },
@@ -29,9 +29,10 @@ const TOOL = {
  * picks the tool for doc questions on its own, without a rule in the user's or the project's CLAUDE.md.
  */
 const INSTRUCTIONS = 'To look up a rule, fact, decision or how-to that exists or may exist in this project\'s docs ' +
-  '(.md, .rst, .adoc, .html, .txt, .pdf), in the docs of its installed Unity packages (offline, in the installed ' +
-  'version) or in the knowledge of installed plugins, call search_knowledge first, before Grep, Glob or Read. Use ' +
-  'Grep only for an exact string, every occurrence, or code; Read only to see more of a file search_knowledge pointed to.';
+  '(.md, .rst, .adoc, .html, .txt, .pdf), in the Unity Manual, Scripting Reference or docs of installed Unity packages ' +
+  '(offline, in the project\'s versions) or in the knowledge of installed plugins, call search_knowledge first, before ' +
+  'Grep, Glob, Read or the web. Use Grep only for an exact string, every occurrence, or code; Read only to see more of ' +
+  'a file search_knowledge pointed to.';
 
 /**
  * Runs one search for a tool call or the command line.

@@ -9,6 +9,7 @@ const { parseSections } = require('../src/markdown');
 const { parseRst, parseAsciidoc, parseHtml, parseText } = require('../src/formats');
 const { parsePdf } = require('../src/pdf');
 const { KnowledgeIndex, collections } = require('../src/index');
+const { unityDocs } = require('../src/unity');
 
 /**
  * Writes files under a new temporary folder.
@@ -90,6 +91,28 @@ function config(projectDir) {
   fs.mkdirSync(path.join(cfg, 'plugins'));
   fs.writeFileSync(path.join(cfg, 'plugins/installed_plugins.json'), JSON.stringify(installed));
   return cfg;
+}
+
+/**
+ * Files of an invented copy of Unity's docs: one Manual page and one Scripting Reference page, with the menus, feedback
+ * form and footer real pages have, and the search index next to them.
+ * @param {string} dir The docs folder to put them in.
+ * @param {string} version What the pages state as their version.
+ * @returns {Record<string, string>} Relative path to content.
+ */
+function unityDocFiles(dir, version) {
+  const page = (title, form, body) => `<html><body><h2>Menu</h2>\nVersion: ${version}\n<h1>${title}</h1>\n${form}${body}\n` +
+    '<div id="_content"></div><p>Footer stripe</p></body></html>';
+  const form = '<div class="scrollToFeedback"><h2>Send stripe feedback</h2></div>\n';
+  const index = (pages, info) => JSON.stringify({ pages, info, common: {}, searchIndex: {} });
+  return {
+    [`${dir}/Manual/index.html`]: page('Manual', '', ''),
+    [`${dir}/Manual/stripes.html`]: page('Paint stripes', '', '<p>Stripes need paint.</p>\n<h2>Setup</h2>\n<p>Mix it.</p>'),
+    [`${dir}/Manual/docdata/index.json`]: index([['stripes', 'Paint stripes']], [['Stripes need paint.', 0], ['Mix it.', 0], ['stray', 9]]),
+    [`${dir}/ScriptReference/Zebra.Run.html`]: page('Zebra.Run', form,
+      '<div class="subsection"><h2>Declaration</h2>public void Run(int speed);</div>\n<div class="subsection"><h3>Description</h3><p>Makes it run.</p></div>'),
+    [`${dir}/ScriptReference/docdata/index.json`]: index([['Zebra.Run', 'Zebra.Run']], [['Makes it run.', 0]]),
+  };
 }
 
 test('parseSections splits on headings outside fences and keeps the heading trail', () => {
@@ -251,6 +274,63 @@ test('a project section ranks before a slightly better match in package docs', a
   });
   process.env.CLAUDE_CONFIG_DIR = tree({});
   assert.match(await new KnowledgeIndex(project).search('stripe settings'), /^## Zebra\nz\.md[^]*## Zebra\nLibrary\//);
+});
+
+test('Unity docs of the project version are searched page by page, without menus, forms and footers', async () => {
+  const editor = tree(unityDocFiles('Editor/Data/Documentation/en', '<b>Unity 9.1</b> (9999.1)'));
+  const project = tree({
+    'ProjectSettings/ProjectVersion.txt': 'm_EditorVersion: 9999.1.2f1\n',
+    'Library/EditorInstance.json': JSON.stringify({ version: '9999.1.2f1', app_contents_path: `${editor}/Editor/Data` }),
+    'own.md': '# Paint stripes\nStripes of this project need its own kind of paint.\n',
+  });
+  process.env.CLAUDE_CONFIG_DIR = tree({});
+  const index = new KnowledgeIndex(project);
+  const docs = `${editor}/Editor/Data/Documentation/en`.replace(/\\/g, '/');
+  assert.strictEqual(await index.search('Zebra.Run', { scope: 'unity' }),
+    `## Zebra.Run\n${docs}/ScriptReference/Zebra.Run.html:3-6\nDeclaration\npublic void Run(int speed);\nDescription\nMakes it run.\n`);
+  const out = await index.search('paint stripes');
+  assert.ok(out.startsWith(`## Paint stripes\nown.md:1-2\n`), out);
+  assert.ok(out.includes(`## Paint stripes\n${docs}/Manual/stripes.html:3-4\nStripes need paint.\n`), out);
+  assert.doesNotMatch(out, /Footer|feedback|Menu/);
+  assert.doesNotMatch(await index.search('paint stripes', { scope: 'project' }), /Manual/);
+});
+
+test('Unity docs are found through the C# project files of the main checkout, the Hub folder and a macOS install', () => {
+  const version = { 'ProjectSettings/ProjectVersion.txt': 'm_EditorVersion: 9999.1.2f1\n' };
+  const windows = tree(unityDocFiles('Editor/Data/Documentation/en', '<b>9999.1</b>'));
+  const main = tree({ 'A.csproj': `<HintPath>Library\\x.dll</HintPath>\n<HintPath>${windows}\\Editor\\Data\\Managed\\UnityEngine.dll</HintPath>` });
+  const worktree = tree({ ...version, '.git': `gitdir: ${main}/.git/worktrees/w\n` });
+  assert.strictEqual(unityDocs(worktree).dir, path.join(windows, 'Editor/Data/Documentation/en'));
+
+  const mac = tree(unityDocFiles('Documentation/en', '<b>9999.1</b>'));
+  const opened = tree({ ...version, 'Library/EditorInstance.json': JSON.stringify({ app_contents_path: `${mac}/Unity.app/Contents` }) });
+  assert.strictEqual(unityDocs(opened).dir, path.join(mac, 'Documentation/en'));
+
+  const hub = tree(unityDocFiles('9999.1.7f1/Editor/Data/Documentation/en', '<b>9999.1</b>'));
+  const setting = JSON.stringify(hub);
+  const home = tree({
+    'UnityHub/secondaryInstallPath.json': setting,
+    '.config/UnityHub/secondaryInstallPath.json': setting,
+    'Library/Application Support/UnityHub/secondaryInstallPath.json': setting,
+  });
+  const { APPDATA, HOME } = process.env;
+  Object.assign(process.env, { APPDATA: home, HOME: home });
+  try {
+    assert.strictEqual(unityDocs(tree(version)).dir, path.join(hub, '9999.1.7f1/Editor/Data/Documentation/en'));
+  } finally {
+    for (const [name, value] of Object.entries({ APPDATA, HOME })) if (value === undefined) delete process.env[name]; else process.env[name] = value;
+  }
+});
+
+test('docs of another Unity version are never used, and one answer says how to install the right ones', async () => {
+  const editor = tree(unityDocFiles('Editor/Data/Documentation/en', '<b>Unity 9.10</b> (9999.10)'));
+  const instance = JSON.stringify({ app_contents_path: `${editor}/Editor/Data` });
+  const project = tree({ 'ProjectSettings/ProjectVersion.txt': 'm_EditorVersion: 9999.1.2f1\n', 'Library/EditorInstance.json': instance });
+  process.env.CLAUDE_CONFIG_DIR = tree({});
+  const index = new KnowledgeIndex(project);
+  assert.match(await index.search('zebra run'), /^No match[^]*\nNote: Unity 9999\.1's own docs .*Manage modules > Documentation.*\/en\/9999\.1\/UnityDocumentation\.zip/);
+  assert.doesNotMatch(await index.search('zebra run'), /Note:/);
+  assert.strictEqual(unityDocs(tree({ 'a.md': '# A\na\n' })), null);
 });
 
 test('a first load leaves the event loop free to answer the client', async () => {
