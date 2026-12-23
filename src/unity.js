@@ -178,4 +178,4 @@ class UnityPages {
   }
 }
 
-module.exports = { UnityPages, packageCache, readJson, unityDocs };
+module.exports = { UnityPages, packageCache, readJson, readText, unityDocs };
