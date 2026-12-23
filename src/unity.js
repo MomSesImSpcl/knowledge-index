@@ -23,6 +23,15 @@ const MEMBER_HEADING = /<h[23]>(Declaration|Parameters|Returns|Description)<\/h[
 const MAX_PAGES = 10;
 
 /**
+ * The name to look an API page up by: no type parameters (`NativeArray<T0>`, `NativeArray_1`) and a dot before properties.
+ * @param {string} name A page's title or file name.
+ * @returns {string} The name, such as `Unity.Collections.NativeArray` or `Transform.position`.
+ */
+function apiName(name) {
+  return name.replace(/<[^>]*>|_\d+(?=[.-]|$)/g, '').replace(/-/g, '.');
+}
+
+/**
  * Reads a JSON file.
  * @param {string} file The file path.
  * @returns {any} The parsed value, or `null` when the file is missing or malformed.
@@ -129,12 +138,17 @@ class UnityPages {
     this.dir = dir;
     /** @type {string[]} Page files relative to the docs folder. */
     this.files = [];
+    /** @type {Map<string, Set<number>>} Scripting Reference pages by {@link apiName}, with and without namespace. */
+    this.names = new Map();
     const texts = [];
     for (const part of ['Manual', 'ScriptReference']) {
       // `pages` lists [page name, title]; `info` lists [passage, page number], many per Manual page.
       const { pages = [], info = [] } = readJson(path.join(dir, part, 'docdata', 'index.json')) ?? {};
       const first = texts.length;
       for (const [name, title] of pages) {
+        if (part === 'ScriptReference') {
+          for (const key of [apiName(title), apiName(name)]) this.names.set(key, (this.names.get(key) ?? new Set()).add(this.files.length));
+        }
         this.files.push(`${part}/${name}.html`);
         texts.push(`${title} ${title} ${title}`);
       }
@@ -145,17 +159,21 @@ class UnityPages {
   }
 
   /**
-   * Reads the pages that match a query best and splits them into sections.
+   * Reads the pages of the APIs a query names and the pages that match it best, and splits them into sections.
    * @param {string[]} queryTokens The query, as `tokenize` returns it.
-   * @returns {Array<import('./markdown').Section & { file: string }>} The sections with their absolute file paths.
+   * @param {string[]} [words] The query's words as written; one that is an API's exact name adds its page.
+   * @returns {Array<import('./markdown').Section & { file: string, exact: boolean }>} The sections with their absolute
+   * file paths, and whether the page is one the query names.
    */
-  sections(queryTokens) {
-    const best = [...this.bm25.scores(queryTokens)].sort((a, b) => b[1] - a[1]).slice(0, MAX_PAGES);
-    return best.flatMap(([i]) => {
+  sections(queryTokens, words = []) {
+    // The ranking alone misses type pages: `Mesh` has hundreds of member pages that repeat the word.
+    const named = new Set(words.flatMap(w => [...this.names.get(w) ?? []]).slice(0, MAX_PAGES));
+    const best = [...this.bm25.scores(queryTokens)].sort((a, b) => b[1] - a[1]).slice(0, MAX_PAGES).map(([i]) => i);
+    return [...new Set([...named, ...best])].slice(0, MAX_PAGES).flatMap((i) => {
       const file = path.join(this.dir, this.files[i]);
       // Cut parts become spaces, so line numbers still match the file.
       const html = readText(file).replace(PAGE_CHROME, m => m.replace(/[^\n]/g, ' ')).replace(MEMBER_HEADING, '<p>$1</p>');
-      return parseHtml(html).map(s => ({ ...s, file }));
+      return parseHtml(html).map(s => ({ ...s, file, exact: named.has(i) }));
     });
   }
 }

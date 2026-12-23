@@ -6,7 +6,7 @@ An MCP server for coding agents (Claude Code, Codex) that searches documentation
 
 - **One tool:** `search_knowledge(query, scope?, max_tokens?, detail?)`.
 - **Section results:** every heading starts a section ([Formats](#formats) says what a section is in each format). The best matches come back whole, with `path:line-endLine`. Matches past the budget come back as titles with line ranges, and sections the results link to come back as "See also" titles. A section is never cut in half.
-- **Ranking:** BM25 over headings, file path and text. Headings count double, and identifiers such as `NativeArray` or `Loop.ExpectVectorized` get a boost when they match exactly.
+- **Ranking:** BM25 over headings, file path and text. Headings count double, and identifiers such as `NativeArray` or `Loop.ExpectVectorized` get a boost when they match exactly. A query that is just the name of a Unity API, such as `Mesh` or `NativeArray<T>`, returns that API's page first. If no result contains an identifier, the answer says so, because the API may not exist in the installed versions.
 - **Unity projects:** the offline docs of the project's Unity version and of its installed packages are part of every search, in the versions the project uses ([Unity docs](#unity-docs)).
 - **No setup, no models:** plain Node.js 18 or newer, no `npm install`, no build step. Files are read at startup and re-read when they change. PDF text comes from Mozilla's PDF.js, vendored in [vendor/unpdf](vendor/unpdf/README.md) and loaded only when a project has PDFs.
 
@@ -182,6 +182,9 @@ Replace `code-intel` with `knowledge-index` in `extraKnownMarketplaces` and in e
 
 ```
 node --test
+node scripts/quality.js <Unity project>
 ```
+
+The second command measures search quality: how often the expected page of the queries in `scripts/quality-queries.json` comes first or in the first 3 or 5 results. It needs a Unity 6 project with the offline docs installed. Run it before and after a change to the ranking; a second argument, the `src` folder of another checkout, measures that version.
 
 To update PDF.js, follow [vendor/unpdf/README.md](vendor/unpdf/README.md).

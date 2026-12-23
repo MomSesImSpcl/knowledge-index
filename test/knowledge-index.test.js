@@ -322,6 +322,28 @@ test('Unity docs are found through the C# project files of the main checkout, th
   }
 });
 
+test('an API the query names comes first, and one no doc contains is named as missing', async () => {
+  const docs = 'Editor/Data/Documentation/en';
+  const files = unityDocFiles(docs, '<b>Unity 9.1</b> (9999.1)');
+  // More member pages than one search reads, all repeating the type's name.
+  const members = Array.from({ length: 12 }, (_, i) => `Herd.Herd${'abcdefghijkl'[i]}`);
+  const pages = [['Unity.Animals.Herd_1', 'Herd<T0>'], ...members.map(m => [m, m])];
+  for (const [name, title] of pages) files[`${docs}/ScriptReference/${name}.html`] = `<h1>${title.replace(/</g, '&lt;')}</h1>\n<p>Page of ${name}.</p>`;
+  files[`${docs}/ScriptReference/docdata/index.json`] = JSON.stringify({ pages, info: pages.map((_, i) => [i ? 'Herd herd.' : 'Many animals that live together.', i]) });
+  const editor = tree(files);
+  const project = tree({
+    'ProjectSettings/ProjectVersion.txt': 'm_EditorVersion: 9999.1.2f1\n',
+    'Library/EditorInstance.json': JSON.stringify({ app_contents_path: `${editor}/Editor/Data` }),
+    'own.md': '# Herd\nHerd herd herd.\n',
+  });
+  process.env.CLAUDE_CONFIG_DIR = tree({});
+  const index = new KnowledgeIndex(project);
+  for (const query of ['Herd<T>', 'Herd', 'Unity.Animals.Herd']) assert.match(await index.search(query), /^## Herd<T0>\n/, query);
+  assert.match(await index.search('how big is a herd'), /^## Herd\nown\.md/);
+  assert.match(await index.search('Herd.RunAway'), /^No result contains Herd\.RunAway: /);
+  assert.doesNotMatch(await index.search('Herd.Herda'), /No result contains/);
+});
+
 test('docs of another Unity version are never used, and one answer says how to install the right ones', async () => {
   const editor = tree(unityDocFiles('Editor/Data/Documentation/en', '<b>Unity 9.10</b> (9999.10)'));
   const instance = JSON.stringify({ app_contents_path: `${editor}/Editor/Data` });

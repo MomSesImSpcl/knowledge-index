@@ -186,7 +186,7 @@ function walk(dir, out = []) {
  * @returns {string[]} The identifiers, matched case-sensitively against section text.
  */
 function identifiers(query) {
-  return (query.match(/[A-Za-z_][\w.]*/g) ?? []).filter(w => w.length >= 3 && /[a-z][A-Z]|[\w][._][\w]/.test(w));
+  return words(query).filter(w => w.length >= 3 && /[a-z][A-Z]|[\w][._][\w]/.test(w));
 }
 
 /**
@@ -198,6 +198,15 @@ function identifiers(query) {
 function searchText(e) {
   const trail = e.trail.join(' ');
   return `${trail} ${trail} ${path.relative(e.collection.root, e.file).replace(/\.[^.\\/]+$/, '')} ${e.text}`;
+}
+
+/**
+ * Splits a query into words as written, keeping dotted names whole.
+ * @param {string} query The raw query.
+ * @returns {string[]} The words, without single letters (`T` in `NativeArray<T>`).
+ */
+function words(query) {
+  return (query.match(/[A-Za-z_][\w.]*\w/g) ?? []);
 }
 
 /** Searchable documentation of one project, refreshed from disk before every query. */
@@ -289,27 +298,34 @@ class KnowledgeIndex {
     if (scope && !names.includes(scope)) return `Unknown scope "${scope}". Scopes: ${names.join(', ')}.${note}`;
     const ids = identifiers(query);
     const tokens = tokenize(query);
+    const named = words(query);
+    const unseen = new Set(ids);
     const ranked = [];
     const rank = (e, i, score) => {
       if (scope && e.collection.name !== scope) return;
       const body = `${e.trail.join(' ')}\n${e.text}`;
-      ranked.push({ e, i, score: score * (WEIGHTS[e.collection.name] ?? 1) * (1 + 0.5 * ids.filter(id => body.includes(id)).length) });
+      const found = ids.filter(id => body.includes(id));
+      for (const id of found) unseen.delete(id);
+      // The page of an API the query names is no passing match. A query of little more than the name wants that page first.
+      const first = e.exact === true && named.length <= 2 && e.trail.length === 1;
+      ranked.push({ e, i, first, score: score * (e.exact ? 1 : WEIGHTS[e.collection.name] ?? 1) * (1 + 0.5 * found.length) });
     };
     for (const [i, score] of this.bm25.scores(tokens)) rank(this.entries[i], i, score);
     const unity = this.collections.find(c => c.name === 'unity');
     if (unity && (!scope || scope === 'unity')) {
       if (this.unity?.dir !== unity.root) this.unity = new UnityPages(unity.root);
-      for (const s of this.unity.sections(tokens)) {
+      for (const s of this.unity.sections(tokens, named)) {
         const e = { ...s, collection: unity };
         rank(e, this.entries.length, this.bm25.scoreText(tokens, searchText(e)));
       }
     }
-    ranked.sort((a, b) => b.score - a.score || a.i - b.i);
+    const best = ranked.reduce((max, h) => Math.max(max, h.score), 0);
+    ranked.sort((a, b) => b.first - a.first || b.score - a.score || a.i - b.i);
     if (!ranked.length) {
       return `No match for "${query}" in ${this.entries.length} sections of ${this.files.size} files (scopes: ${names.join(', ')}). ` +
         `Try other words, or grep for an exact string.${note}`;
     }
-    const hits = ranked.filter(h => h.score >= ranked[0].score * MIN_RELATIVE);
+    const hits = ranked.filter(h => h.first || h.score >= best * MIN_RELATIVE);
     let budget = Math.max(200, maxTokens) * CHARS_PER_TOKEN;
     const full = [];
     const fullEntries = [];
@@ -329,6 +345,10 @@ class KnowledgeIndex {
     const seeAlso = this.linked(fullEntries, shown)
       .map(e => `- ${this.heading(e)}: ${this.where(e)}`);
     const parts = [...full];
+    if (unseen.size) {
+      parts.unshift(`No result contains ${[...unseen].join(' or ')}: it may not exist in the installed versions, or its package ` +
+        'or docs are not installed. The matches below are only similar.\n');
+    }
     if (titles.length) parts.push(`${full.length ? 'More matches' : 'Matches'} (read the lines if needed):\n${titles.join('\n')}`);
     if (seeAlso.length) parts.push(`See also (linked from the sections above):\n${seeAlso.join('\n')}`);
     return parts.join('\n') + note;
