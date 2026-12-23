@@ -1,11 +1,12 @@
-// Finds the documentation files to search (the project, the user's marked folders, installed plugins' marked folders),
-// keeps their sections indexed between queries and assembles token-budgeted answers.
+// Finds the documentation files to search (the project, its Unity packages and Unity's own docs, the user's marked
+// folders, installed plugins' marked folders), keeps their sections indexed between queries and assembles token-budgeted answers.
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
 const { Bm25, tokenize } = require('./bm25');
 const { EXTENSIONS, parseFile } = require('./formats');
+const { UnityPages, packageCache, readJson, unityDocs } = require('./unity');
 
 /** The marker file a folder ships to have its knowledge indexed: `{ "folders": ["knowledge"] }`. */
 const MARKER = 'knowledge-index.json';
@@ -25,6 +26,13 @@ const CHARS_PER_TOKEN = 4;
 /** Matches scoring below this share of the best score are dropped as noise. */
 const MIN_RELATIVE = 0.3;
 
+/**
+ * Score factors of Unity's docs, so a passing match in thousands of their pages does not outrank the project's or a
+ * plugin's own docs; other collections count in full. On 34 queries about own docs, Unity's docs took the first place
+ * 22 times at full weight and 3 times with these; lower ones cost queries about packages and Unity their first places.
+ */
+const WEIGHTS = { packages: 0.75, unity: 0.55 };
+
 /** The most matches listed by title after the full sections. */
 const MAX_TITLES = 10;
 
@@ -33,7 +41,7 @@ const MAX_SEE_ALSO = 8;
 
 /**
  * @typedef {object} Collection
- * @property {string} name `project`, `user` or a plugin name.
+ * @property {string} name `project`, `packages`, `unity`, `user` or a plugin name.
  * @property {string} root The folder its paths are relative to.
  * @property {string[]|null} folders The marked folders, or `null` for every documentation file of the project.
  */
@@ -51,23 +59,13 @@ function configDir() {
 }
 
 /**
- * Reads a JSON file.
- * @param {string} file The file path.
- * @returns {any} The parsed value, or `null` when the file is missing or malformed.
+ * Resolves a path so that paths of the same folder or file compare equal, ignoring case on Windows.
+ * @param {string} p The path.
+ * @returns {string} The key to compare or look up by; not for display.
  */
-function readJson(file) {
-  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
-}
-
-/**
- * Compares two paths after resolving them, ignoring case on Windows.
- * @param {string} a The first path.
- * @param {string} b The second path.
- * @returns {boolean} True if both name the same folder or file, false otherwise.
- */
-function samePath(a, b) {
-  const norm = (p) => path.resolve(p).replace(/[\\/]+$/, '');
-  return process.platform === 'win32' ? norm(a).toLowerCase() === norm(b).toLowerCase() : norm(a) === norm(b);
+function pathKey(p) {
+  const full = path.resolve(p).replace(/[\\/]+$/, '');
+  return process.platform === 'win32' ? full.toLowerCase() : full;
 }
 
 /**
@@ -97,7 +95,7 @@ function installedPlugins(projectDir, cfg) {
   const result = [];
   for (const [key, entries] of Object.entries(installed)) {
     if (enabled[key] === false || !Array.isArray(entries)) continue;
-    const entry = entries.find(e => e.scope !== 'user' && e.projectPath && samePath(e.projectPath, projectDir)) ??
+    const entry = entries.find(e => e.scope !== 'user' && e.projectPath && pathKey(e.projectPath) === pathKey(projectDir)) ??
       entries.find(e => e.scope === 'user');
     if (entry?.installPath) result.push([key.split('@')[0], entry.installPath]);
   }
@@ -105,15 +103,21 @@ function installedPlugins(projectDir, cfg) {
 }
 
 /**
- * The collections to search for a project: the project itself, the configuration folder if it has a marker, and
- * every applicable plugin with a marker. A folder already in the list is not added twice.
+ * The collections to search for a project: the project itself, the offline docs of its installed Unity packages and
+ * of its Unity version, the configuration folder if it has a marker, and every applicable plugin with a marker. A
+ * folder already in the list is not added twice.
  * @param {string} projectDir The project folder.
  * @returns {Collection[]} The collections, project first.
  */
 function collections(projectDir) {
   const out = [];
-  const add = (name, root, folders) => { if (!out.some(c => samePath(c.root, root))) out.push({ name, root, folders }); };
+  const add = (name, root, folders) => { if (!out.some(c => pathKey(c.root) === pathKey(root))) out.push({ name, root, folders }); };
   add('project', projectDir, markerFolders(projectDir));
+  const cache = packageCache(projectDir);
+  if (cache) add('packages', cache, fs.readdirSync(cache).map(p => `${p}/Documentation~`));
+  const unity = unityDocs(projectDir)?.dir;
+  // No folders to index: its pages are too many, so a search reads the few it needs.
+  if (unity) add('unity', unity, []);
   const cfg = configDir();
   const userFolders = markerFolders(cfg);
   if (userFolders) add('user', cfg, userFolders);
@@ -185,6 +189,17 @@ function identifiers(query) {
   return (query.match(/[A-Za-z_][\w.]*/g) ?? []).filter(w => w.length >= 3 && /[a-z][A-Z]|[\w][._][\w]/.test(w));
 }
 
+/**
+ * The text a section is ranked by. Headings count twice and the file path once, so a heading match outranks a passing
+ * mention in a body.
+ * @param {Entry} e The section.
+ * @returns {string} The text.
+ */
+function searchText(e) {
+  const trail = e.trail.join(' ');
+  return `${trail} ${trail} ${path.relative(e.collection.root, e.file).replace(/\.[^.\\/]+$/, '')} ${e.text}`;
+}
+
 /** Searchable documentation of one project, refreshed from disk before every query. */
 class KnowledgeIndex {
   /**
@@ -198,10 +213,16 @@ class KnowledgeIndex {
     this.files = new Map();
     /** @type {Entry[]} Every indexed section. */
     this.entries = [];
+    /** @type {Map<string, Entry[]>} The sections of each file by {@link pathKey}, to resolve links. */
+    this.byFile = new Map();
     /** @type {Collection[]} The collections of the last refresh. */
     this.collections = [];
     /** @type {Bm25|null} The ranking over {@link KnowledgeIndex#entries}. */
     this.bm25 = null;
+    /** @type {UnityPages|null} Unity's own docs, loaded by the first search that includes them. */
+    this.unity = null;
+    /** @type {boolean} Whether an answer already said that Unity's own docs are not installed. */
+    this.noted = false;
     /** @type {Promise<void>} The last queued refresh; refreshes run one at a time. */
     this.queue = Promise.resolve();
   }
@@ -234,7 +255,8 @@ class KnowledgeIndex {
         let f = this.files.get(file);
         if (!f || f.mtimeMs !== st.mtimeMs || f.size !== st.size) {
           changed = true;
-          try { f = { mtimeMs: st.mtimeMs, size: st.size, sections: await parseFile(file, fs.readFileSync(file)) }; } catch { continue; }
+          // Reading asynchronously lets the server answer `initialize` while a first load of many files runs.
+          try { f = { mtimeMs: st.mtimeMs, size: st.size, sections: await parseFile(file, await fs.promises.readFile(file)) }; } catch { continue; }
         }
         fresh.set(file, f);
         owner.set(file, c);
@@ -244,13 +266,10 @@ class KnowledgeIndex {
     this.files = fresh;
     this.collections = cols;
     if (!changed) return;
-    this.entries = [];
-    for (const [file, f] of fresh) for (const s of f.sections) this.entries.push({ ...s, file, collection: owner.get(file) });
-    // Headings count twice and the file path once, so a heading match outranks a passing mention in a body.
-    this.bm25 = new Bm25(this.entries.map((e) => {
-      const trail = e.trail.join(' ');
-      return tokenize(`${trail} ${trail} ${path.relative(e.collection.root, e.file).replace(/\.[^.\\/]+$/, '')} ${e.text}`);
-    }));
+    this.byFile = new Map();
+    for (const [file, f] of fresh) this.byFile.set(pathKey(file), f.sections.map(s => ({ ...s, file, collection: owner.get(file) })));
+    this.entries = [...this.byFile.values()].flat();
+    this.bm25 = new Bm25(this.entries.map(searchText));
   }
 
   /**
@@ -258,7 +277,7 @@ class KnowledgeIndex {
    * rest by title and line range, then sections the returned ones link to. A section never gets cut.
    * @param {string} query What to look up, in the words the docs would use.
    * @param {object} [options] Search options.
-   * @param {string} [options.scope] Only this collection: `project`, `user` or a plugin name.
+   * @param {string} [options.scope] Only this collection: `project`, `packages`, `unity`, `user` or a plugin name.
    * @param {number} [options.maxTokens] The approximate answer size in tokens; default {@link DEFAULT_TOKENS}.
    * @param {'sections'|'titles'} [options.detail] `titles` lists matches without their text.
    * @returns {Promise<string>} The answer text, or a message saying nothing matched.
@@ -266,19 +285,29 @@ class KnowledgeIndex {
   async search(query, { scope, maxTokens = DEFAULT_TOKENS, detail = 'sections' } = {}) {
     await this.refresh();
     const names = this.collections.map(c => c.name);
-    if (scope && !names.includes(scope)) return `Unknown scope "${scope}". Scopes: ${names.join(', ')}.`;
+    const note = this.missingDocsNote();
+    if (scope && !names.includes(scope)) return `Unknown scope "${scope}". Scopes: ${names.join(', ')}.${note}`;
     const ids = identifiers(query);
+    const tokens = tokenize(query);
     const ranked = [];
-    for (const [i, score] of this.bm25.scores(tokenize(query))) {
-      const e = this.entries[i];
-      if (scope && e.collection.name !== scope) continue;
+    const rank = (e, i, score) => {
+      if (scope && e.collection.name !== scope) return;
       const body = `${e.trail.join(' ')}\n${e.text}`;
-      ranked.push({ e, i, score: score * (1 + 0.5 * ids.filter(id => body.includes(id)).length) });
+      ranked.push({ e, i, score: score * (WEIGHTS[e.collection.name] ?? 1) * (1 + 0.5 * ids.filter(id => body.includes(id)).length) });
+    };
+    for (const [i, score] of this.bm25.scores(tokens)) rank(this.entries[i], i, score);
+    const unity = this.collections.find(c => c.name === 'unity');
+    if (unity && (!scope || scope === 'unity')) {
+      if (this.unity?.dir !== unity.root) this.unity = new UnityPages(unity.root);
+      for (const s of this.unity.sections(tokens)) {
+        const e = { ...s, collection: unity };
+        rank(e, this.entries.length, this.bm25.scoreText(tokens, searchText(e)));
+      }
     }
     ranked.sort((a, b) => b.score - a.score || a.i - b.i);
     if (!ranked.length) {
       return `No match for "${query}" in ${this.entries.length} sections of ${this.files.size} files (scopes: ${names.join(', ')}). ` +
-        'Try other words, or grep for an exact string.';
+        `Try other words, or grep for an exact string.${note}`;
     }
     const hits = ranked.filter(h => h.score >= ranked[0].score * MIN_RELATIVE);
     let budget = Math.max(200, maxTokens) * CHARS_PER_TOKEN;
@@ -302,7 +331,21 @@ class KnowledgeIndex {
     const parts = [...full];
     if (titles.length) parts.push(`${full.length ? 'More matches' : 'Matches'} (read the lines if needed):\n${titles.join('\n')}`);
     if (seeAlso.length) parts.push(`See also (linked from the sections above):\n${seeAlso.join('\n')}`);
-    return parts.join('\n');
+    return parts.join('\n') + note;
+  }
+
+  /**
+   * Says, once per index, how to install Unity's own docs when a Unity project's version has none on this machine.
+   * @returns {string} The line to end an answer with, or nothing.
+   */
+  missingDocsNote() {
+    const unity = this.noted ? null : unityDocs(this.projectDir);
+    if (!unity || unity.dir) return '';
+    this.noted = true;
+    return `\nNote: Unity ${unity.version}'s own docs (Manual, Scripting Reference) are not installed, so they were not searched. ` +
+      'To add them: Unity Hub > Installs > Manage > Manage modules > Documentation, or unpack ' +
+      `https://cloudmedia-docs.unity3d.com/docscloudstorage/en/${unity.version}/UnityDocumentation.zip ` +
+      `into the Editor's ${process.platform === 'darwin' ? 'install' : 'Editor/Data'} folder.`;
   }
 
   /**
@@ -318,7 +361,7 @@ class KnowledgeIndex {
         if (out.length >= MAX_SEE_ALSO) return out;
         const [file, anchor] = target.split('#');
         const abs = file ? path.resolve(path.dirname(e.file), decodeURI(file)) : e.file;
-        const sections = this.entries.filter(x => samePath(x.file, abs));
+        const sections = this.byFile.get(pathKey(abs)) ?? [];
         const hit = (anchor && sections.find(x => x.slug === anchor.toLowerCase())) || sections[0];
         if (hit && !shown.has(hit)) { shown.add(hit); out.push(hit); }
       }
@@ -336,12 +379,13 @@ class KnowledgeIndex {
   }
 
   /**
-   * Where a section is, ready for the Read tool: project files relative to the project, others absolute.
+   * Where a section is, ready for the Read tool: files in the project folder relative to it, others absolute.
    * @param {Entry} e The section.
    * @returns {string} `path:line-endLine`, or `path page n` for a PDF page, with forward slashes.
    */
   where(e) {
-    const file = (e.collection.name === 'project' ? path.relative(this.projectDir, e.file) : e.file).replace(/\\/g, '/');
+    const rel = path.relative(this.projectDir, e.file);
+    const file = (rel.startsWith('..') || path.isAbsolute(rel) ? e.file : rel).replace(/\\/g, '/');
     return e.unit === 'page' ? `${file} page ${e.line}` : `${file}:${e.line}-${e.endLine}`;
   }
 }
