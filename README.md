@@ -95,7 +95,7 @@ Codex sees the `project` scope and the `user` marker. Plugin markers are found t
 
 ## Tell the agent when to use it
 
-Nothing to set up: at startup the server sends instructions saying to call `search_knowledge` first for doc questions, and Claude Code puts them in the agent's system prompt. The tool description says the same. In a test without any user or project rule about the tool, agents called it first for Markdown and PDF questions.
+Nothing to set up: at startup the server sends instructions saying to call `search_knowledge` first for doc questions, and Claude Code puts them in the agent's system prompt. The tool description says the same. In a test without any user or project rule about the tool, agents called it first for Markdown, PDF, Unity Manual and Unity package questions.
 
 If an agent still reaches for grep first, a line in your global rules (`CLAUDE.md`, `AGENTS.md`) helps:
 
