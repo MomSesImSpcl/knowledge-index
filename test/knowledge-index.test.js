@@ -159,6 +159,16 @@ test('parseHtml splits on h1-h6 into text, drops scripts and menus, keeps source
   assert.deepStrictEqual([s[1].trail, s[1].text], [['Pooling & reuse', 'Free lists'], 'one\ntwo!']);
 });
 
+test('parseHtml keeps code indentation and puts a table row on one line', () => {
+  const text = html => parseHtml(html)[0].text;
+  assert.strictEqual(text('<p>Use:</p><pre class="cs">\nvoid <b>A</b>()\n{\n\n    B&lt;int&gt;();<br>    C();  \n}\n</pre><p>Done.</p>'),
+    'Use:\nvoid A()\n{\n\n    B<int>();\n    C();\n}\nDone.');
+  assert.strictEqual(text('<table><tr><th>Name</th><th>What</th></tr>\n<tr><td>a</td>\n<td><p>one <b>t</b>wo</p><ul><li>x</li></ul></td></tr></table>'),
+    'Name | What\na | one two x');
+  // A table inside a cell: the inner rows stay rows.
+  assert.strictEqual(text('<table><tr><td>out<table><tr><td>1</td><td>2</td></tr></table></td></tr></table>'), 'out\n1 | 2');
+});
+
 test('parseText keeps a text file as one section', () => {
   assert.deepStrictEqual(parseText('Line one\n\nLine two\n\n').map(x => [x.title, x.line, x.endLine, x.text]),
     [['', 1, 3, 'Line one\n\nLine two']]);
