@@ -1,13 +1,13 @@
 // Measures search quality on a real project: how often the expected page of each query in quality-queries.json comes
 // first or in the first 3 or 5 results. Needs a Unity 6 project whose Editor docs and packages are installed, and the
-// unity-perf plugin; queries whose scope is missing are left out.
+// unity-handbook plugin; queries whose scope is missing are left out.
 // Usage: node scripts/quality.js <projectDir> [src folder of another version to compare]
 const path = require('path');
 const queries = require('./quality-queries.json');
 const { KnowledgeIndex } = require(path.resolve(process.argv[3] ?? path.join(__dirname, '../src'), 'index.js'));
 
 /** The scope that must be there for a group of queries. */
-const SCOPE = { api: 'unity', unity: 'unity', packages: 'packages', 'unity-perf': 'unity-perf' };
+const SCOPE = { api: 'unity', unity: 'unity', packages: 'packages', 'unity-handbook': 'unity-handbook' };
 
 (async () => {
   const index = new KnowledgeIndex(process.argv[2] ?? '.');
