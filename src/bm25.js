@@ -1,4 +1,4 @@
-// BM25 ranking over token lists. Deterministic, no model download. Adapted from Unity-Performance's
+// BM25 ranking over token lists. Deterministic, no model download. Adapted from Unity-Handbook's
 // tools/helper-index/src/bm25.js (same tokenizer, so identifiers split the same way in both tools).
 // shortcut: lexical only, so synonyms ("clamp" vs "limit") miss; add embeddings only if measured recall is poor.
 
